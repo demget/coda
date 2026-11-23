@@ -1,0 +1,17 @@
+# Coda on a server. The secrets directory beside this file holds app.pem, the
+# GitHub App's private key, and webhook.env with CODA_APP_ID and
+# CODA_WEBHOOK_SECRET.
+services:
+  coda:
+    build: .
+    image: coda
+    restart: unless-stopped
+    init: true
+    ports:
+      - 127.0.0.1:7475:7475
+    env_file: secrets/webhook.env
+    environment:
+      CODA_PRIVATE_KEY_FILE: /run/secrets/app.pem
+    volumes:
+      - ./data:/data
+      - ./secrets/app.pem:/run/secrets/app.pem:ro

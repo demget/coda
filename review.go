@@ -1,0 +1,634 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"text/template"
+	"time"
+)
+
+const (
+	Model       = "gpt-6.2-sol"
+	Effort      = "ultra"    // the three review passes
+	CheckEffort = "high"     // whether open findings were fixed
+	WalkEffort  = "medium"   // the walkthrough
+	Tier        = "priority" // Codex's Fast tier
+)
+
+//go:embed passes prompts
+var files embed.FS
+
+var prompts = template.Must(template.ParseFS(files, "prompts/*.md"))
+
+// Pass is one of the three reviews Coda runs on every push.
+type Pass struct {
+	Key, Title string
+	// Skill is the repository's own skill that replaces the built-in
+	// instructions when the repository has it.
+	Skill, Builtin string
+}
+
+var Passes = []Pass{
+	{"correctness", "Correctness", "", "passes/correctness.md"},
+	{"coupling", "Coupling", ".agents/skills/untangle/SKILL.md", "passes/untangle.md"},
+	{"fit", "Fit", ".agents/skills/make-native/SKILL.md", "passes/make-native.md"},
+}
+
+func passTitle(key string) string {
+	for _, p := range Passes {
+		if p.Key == key {
+			return p.Title
+		}
+	}
+	return key
+}
+
+// Finding is one defect a pass reports.
+type Finding struct {
+	Path       string  `json:"path"`
+	Line       int     `json:"line"`
+	EndLine    *int    `json:"end_line"`
+	Severity   string  `json:"severity"`
+	Tag        string  `json:"tag"`
+	Title      string  `json:"title"`
+	Body       string  `json:"body"`
+	Suggestion *string `json:"suggestion"`
+}
+
+// Item is a finding Coda already raised: a review thread, or a note kept in
+// the summary.
+type Item struct {
+	ID       string `json:"id"`
+	Pass     string `json:"pass"`
+	Severity string `json:"severity"`
+	Tag      string `json:"tag"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+
+	// Set only on threads.
+	Comment  int64  `json:"-"`
+	URL      string `json:"-"`
+	Resolved bool   `json:"-"`
+}
+
+type Fixed struct {
+	Pass  string `json:"pass"`
+	Title string `json:"title"`
+	SHA   string `json:"sha"`
+}
+
+type Walkthrough struct {
+	Groups []struct {
+		Files  []string `json:"files"`
+		Change string   `json:"change"`
+	} `json:"groups"`
+	Diagram *string `json:"diagram"`
+}
+
+// State is what Coda remembers about a pull request, kept hidden in its
+// summary comment.
+type State struct {
+	Reviewed    string       `json:"reviewed,omitempty"`
+	Notes       []Item       `json:"notes,omitempty"`
+	Fixed       []Fixed      `json:"fixed,omitempty"`
+	Walkthrough *Walkthrough `json:"walkthrough,omitempty"`
+	Next        int          `json:"next,omitempty"`
+}
+
+// Comment is an issue comment, which is where the summary lives.
+type Comment struct {
+	ID      int64
+	HTMLURL string `json:"html_url"`
+	Body    string
+	User    struct{ Login string }
+}
+
+type Review struct {
+	ID       int64
+	Body     string
+	CommitID string `json:"commit_id"`
+	User     struct{ Login string }
+}
+
+// PR is a pull request as Coda left it.
+type PR struct {
+	Number int
+	Data   struct {
+		Title             string
+		Body              string
+		AuthorAssociation string `json:"author_association"`
+		Head              struct{ SHA string }
+		Base              struct {
+			SHA string
+			Ref string
+		}
+	}
+	Summary *Comment
+	State   State
+	Threads []Item
+	Reviews []Review
+}
+
+const summaryMark = "<!-- coda:summary -->"
+
+var (
+	stateMark = regexp.MustCompile(`<!-- coda:state (\S+) -->`)
+	headline  = regexp.MustCompile(`^\*\*(\S+) (\w+)\*\* · (.+?) · \*\*(.+)\*\*`)
+	passMark  = regexp.MustCompile(`<!-- coda:(\w+) -->\s*$`)
+)
+
+func passMarker(key string) string { return "<!-- coda:" + key + " -->" }
+
+// parse reads the pass, severity, tag and title back from a finding Coda
+// posted as a comment; ok is false for any other comment.
+func parse(body string) (it Item, ok bool) {
+	m, p := headline.FindStringSubmatch(body), passMark.FindStringSubmatch(body)
+	if m == nil || p == nil {
+		return it, false
+	}
+	return Item{Pass: p[1], Severity: strings.ToLower(m[2]), Tag: m[3], Title: m[4], Body: body}, true
+}
+
+const threadsQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id isResolved path line originalLine
+          comments(first: 1) { nodes { databaseId url body author { login } } }
+        }
+      }
+    }
+  }
+}`
+
+func LoadPR(ctx context.Context, c *Client, bot string, number int) (*PR, error) {
+	pr := &PR{Number: number}
+	if err := c.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", c.Repo, number), nil, &pr.Data); err != nil {
+		return nil, err
+	}
+	var comments []Comment
+	if err := c.All(ctx, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", c.Repo, number), &comments); err != nil {
+		return nil, err
+	}
+	for _, cm := range comments {
+		if cm.User.Login == bot && strings.Contains(cm.Body, summaryMark) {
+			pr.Summary = &cm
+			if m := stateMark.FindStringSubmatch(cm.Body); m != nil {
+				raw, err := base64.StdEncoding.DecodeString(m[1])
+				if err == nil {
+					err = json.Unmarshal(raw, &pr.State)
+				}
+				if err != nil {
+					return nil, fmt.Errorf("summary state: %w", err)
+				}
+			}
+			break
+		}
+	}
+	if err := c.All(ctx, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", c.Repo, number), &pr.Reviews); err != nil {
+		return nil, err
+	}
+	pr.Reviews = slices.DeleteFunc(pr.Reviews, func(r Review) bool { return r.User.Login != bot })
+	return pr, pr.LoadThreads(ctx, c, bot)
+}
+
+func (pr *PR) LoadThreads(ctx context.Context, c *Client, bot string) error {
+	owner, name, _ := strings.Cut(c.Repo, "/")
+	var res struct {
+		Repository struct {
+			PullRequest struct {
+				ReviewThreads struct {
+					Nodes []struct {
+						ID                 string
+						IsResolved         bool
+						Path               string
+						Line, OriginalLine *int
+						Comments           struct {
+							Nodes []struct {
+								DatabaseID int64
+								URL        string
+								Body       string
+								Author     *struct{ Login string }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	vars := map[string]any{"owner": owner, "name": name, "number": pr.Number}
+	if err := c.GraphQL(ctx, threadsQuery, vars, &res); err != nil {
+		return err
+	}
+	pr.Threads = nil
+	for _, t := range res.Repository.PullRequest.ReviewThreads.Nodes {
+		first := t.Comments.Nodes[0]
+		it, ok := parse(first.Body)
+		if !ok || first.Author == nil || first.Author.Login != strings.TrimSuffix(bot, "[bot]") {
+			continue
+		}
+		it.ID, it.Comment, it.URL, it.Resolved, it.Path = t.ID, first.DatabaseID, first.URL, t.IsResolved, t.Path
+		for _, l := range []*int{t.Line, t.OriginalLine} {
+			if l != nil {
+				it.Line = *l
+				break
+			}
+		}
+		pr.Threads = append(pr.Threads, it)
+	}
+	return nil
+}
+
+// LastReviewed is the head Coda last finished reviewing.
+func (pr *PR) LastReviewed() string {
+	if pr.State.Reviewed != "" {
+		return pr.State.Reviewed
+	}
+	// Reviews from before the summary existed carry the commit they read.
+	if n := len(pr.Reviews); n > 0 {
+		return pr.Reviews[n-1].CommitID
+	}
+	return ""
+}
+
+func (pr *PR) Open() []Item {
+	var open []Item
+	for _, t := range pr.Threads {
+		if !t.Resolved {
+			open = append(open, t)
+		}
+	}
+	return append(open, pr.State.Notes...)
+}
+
+func (pr *PR) WriteSummary(ctx context.Context, c *Client, body string) error {
+	var out Comment
+	var err error
+	if pr.Summary != nil {
+		err = c.Do(ctx, "PATCH", fmt.Sprintf("/repos/%s/issues/comments/%d", c.Repo, pr.Summary.ID), map[string]string{"body": body}, &out)
+	} else {
+		err = c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", c.Repo, pr.Number), map[string]string{"body": body}, &out)
+	}
+	if err == nil {
+		pr.Summary = &out
+	}
+	return err
+}
+
+// Reviewer runs reviews: it owns the repositories' clones and the Codex logs.
+type Reviewer struct {
+	App   *App
+	Repos *Repos
+	Logs  string
+}
+
+// Review brings one pull request up to date: it settles the findings the
+// new commits fixed, posts the new ones, and rewrites the summary.
+func (rv *Reviewer) Review(ctx context.Context, repo string, number int) error {
+	c, err := rv.App.Repo(ctx, repo)
+	if err != nil {
+		return err
+	}
+	pr, err := LoadPR(ctx, c, rv.App.Bot, number)
+	if err != nil {
+		return err
+	}
+	head, base, last := pr.Data.Head.SHA, pr.Data.Base.SHA, pr.LastReviewed()
+	if last == head {
+		slog.Info("already reviewed", "repo", repo, "pr", number, "head", head[:7])
+		return nil
+	}
+	dir, done, err := rv.Repos.Checkout(ctx, c, head, base)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err := pr.WriteSummary(ctx, c, status(pr, fmt.Sprintf("⏳ Reviewing `%s`…", head[:7]))); err != nil {
+		return err
+	}
+	since := ""
+	if last != "" && isAncestor(ctx, dir, last, head) {
+		since = last
+	}
+	learned, err := reactions(ctx, c, rv.App.Bot)
+	if err != nil {
+		return err
+	}
+
+	jobs := map[string]job{}
+	var prior []string
+	for _, t := range pr.Threads {
+		prior = append(prior, fmt.Sprintf("- %s · %s · %s", t.Pass, t.Tag, t.Title))
+	}
+	for _, n := range pr.State.Notes {
+		prior = append(prior, fmt.Sprintf("- %s · %s · %s", n.Pass, n.Tag, n.Title))
+	}
+	for _, f := range pr.State.Fixed {
+		prior = append(prior, fmt.Sprintf("- %s · %s (fixed)", f.Pass, f.Title))
+	}
+	for _, p := range Passes {
+		instructions, err := os.ReadFile(filepath.Join(dir, p.Skill))
+		if p.Skill == "" || err != nil {
+			instructions, _ = files.ReadFile(p.Builtin)
+		}
+		body := pr.Data.Body
+		if body == "" {
+			body = "(empty)"
+		}
+		jobs[p.Key] = job{"review.md", map[string]any{
+			"Title": p.Title, "Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
+			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
+			"Learned": learned, "Instructions": string(instructions), "Body": body,
+		}, findingsSchema, Effort}
+	}
+	if open := pr.Open(); last != "" && len(open) > 0 {
+		var items []string
+		for _, it := range open {
+			items = append(items, fmt.Sprintf("### %s\n\n%s · `%s:%d`\n\n%s", it.ID, it.Pass, it.Path, it.Line, it.Body))
+		}
+		jobs["check"] = job{"check.md", map[string]any{
+			"Number": number, "Head": head, "Since": last, "Items": strings.Join(items, "\n\n"),
+		}, checkSchema, CheckEffort}
+	}
+	jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
+		"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
+	}, walkSchema, WalkEffort}
+
+	results := map[string]json.RawMessage{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for name, j := range jobs {
+		wg.Go(func() {
+			log := filepath.Join(rv.Logs, repo, fmt.Sprintf("%d-%s-%s.log", number, head[:7], name))
+			out, err := j.run(ctx, dir, log)
+			if err != nil {
+				slog.Error("codex job failed", "repo", repo, "pr", number, "job", name, "err", err, "log", log)
+				return
+			}
+			mu.Lock()
+			results[name] = out
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A review can outlast the token that started it.
+	if c, err = rv.App.Repo(ctx, repo); err != nil {
+		return err
+	}
+	return post(ctx, c, rv.App.Bot, pr, dir, base, head, results)
+}
+
+type job struct {
+	prompt string
+	data   map[string]any
+	schema map[string]any
+	effort string
+}
+
+func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, error) {
+	var prompt strings.Builder
+	if err := prompts.ExecuteTemplate(&prompt, j.prompt, j.data); err != nil {
+		return nil, err
+	}
+	tmp, err := os.MkdirTemp("", "coda-job-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	schema, _ := json.Marshal(j.schema)
+	if err := os.WriteFile(filepath.Join(tmp, "schema.json"), schema, 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return nil, err
+	}
+	logf, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer logf.Close()
+	cmd := exec.CommandContext(ctx, "codex", "exec",
+		"-C", dir,
+		"-m", Model,
+		"-c", "model_reasoning_effort="+j.effort,
+		"-c", "service_tier="+Tier,
+		"--sandbox", "read-only",
+		"--color", "never",
+		"--output-schema", filepath.Join(tmp, "schema.json"),
+		"-o", filepath.Join(tmp, "out.json"),
+		"-",
+	)
+	// The model reads text from the pull request, so it gets nothing of
+	// Coda's environment but what Codex itself needs.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "CODEX_HOME=" + os.Getenv("CODEX_HOME"), "LANG=C.UTF-8"}
+	cmd.Stdin = strings.NewReader(prompt.String())
+	cmd.Stdout, cmd.Stderr = logf, logf
+	start := time.Now()
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("codex: %w", err)
+	}
+	slog.Info("codex job done", "log", logPath, "took", time.Since(start).Round(time.Second))
+	return os.ReadFile(filepath.Join(tmp, "out.json"))
+}
+
+// reactions lists Coda's recent findings in the repository that the owner
+// reacted to, so later reviews follow their taste.
+func reactions(ctx context.Context, c *Client, bot string) (string, error) {
+	var comments []struct {
+		Body      string
+		User      struct{ Login string }
+		Reactions struct {
+			Up   int `json:"+1"`
+			Down int `json:"-1"`
+		}
+	}
+	if err := c.Do(ctx, "GET", "/repos/"+c.Repo+"/pulls/comments?sort=created&direction=desc&per_page=100", nil, &comments); err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, cm := range comments {
+		it, ok := parse(cm.Body)
+		if !ok || cm.User.Login != bot || cm.Reactions.Up+cm.Reactions.Down == 0 {
+			continue
+		}
+		vote := "👍 upvoted"
+		if cm.Reactions.Down > 0 {
+			vote = "👎 downvoted"
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s · %s", vote, it.Tag, it.Title))
+	}
+	return strings.Join(lines[:min(len(lines), 40)], "\n"), nil
+}
+
+var icons = map[string]string{"critical": "🔴", "major": "🟠", "minor": "🟡"}
+
+func commentBody(key string, f Finding) string {
+	severity := strings.ToUpper(f.Severity[:1]) + f.Severity[1:]
+	body := fmt.Sprintf("**%s %s** · %s · **%s**\n\n%s", icons[f.Severity], severity, f.Tag, f.Title, f.Body)
+	if f.Suggestion != nil {
+		body += "\n\n```suggestion\n" + strings.TrimRight(*f.Suggestion, "\n") + "\n```"
+	}
+	return body + "\n\n" + passMarker(key)
+}
+
+type reviewComment struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Side      string `json:"side"`
+	StartLine int    `json:"start_line,omitempty"`
+	StartSide string `json:"start_side,omitempty"`
+	Body      string `json:"body"`
+}
+
+func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage) error {
+	state := pr.State
+
+	// Settle what the new commits fixed: a thread gets a reply and is
+	// resolved, a note is dropped.
+	if raw, ok := results["check"]; ok {
+		var check struct {
+			Fixed []struct{ ID, Evidence string }
+		}
+		if err := json.Unmarshal(raw, &check); err != nil {
+			return err
+		}
+		for _, f := range check.Fixed {
+			var settled *Item
+			if i := slices.IndexFunc(pr.Threads, func(t Item) bool { return t.ID == f.ID && !t.Resolved }); i >= 0 {
+				t := pr.Threads[i]
+				reply := map[string]string{"body": fmt.Sprintf("✅ Fixed in %s: %s", head[:7], f.Evidence)}
+				if err := c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/comments/%d/replies", c.Repo, pr.Number, t.Comment), reply, nil); err != nil {
+					return err
+				}
+				resolve := `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }`
+				if err := c.GraphQL(ctx, resolve, map[string]any{"id": t.ID}, nil); err != nil {
+					return err
+				}
+				settled = &t
+			} else if i := slices.IndexFunc(state.Notes, func(n Item) bool { return n.ID == f.ID }); i >= 0 {
+				n := state.Notes[i]
+				state.Notes = slices.Delete(slices.Clone(state.Notes), i, i+1)
+				settled = &n
+			}
+			if settled != nil {
+				state.Fixed = append(state.Fixed, Fixed{settled.Pass, settled.Title, head[:7]})
+			}
+		}
+	}
+
+	// Critical and major findings go on their lines; minor ones, and any
+	// without a line in the diff, are kept as notes in the summary.
+	lines, err := Commentable(ctx, dir, base, head)
+	if err != nil {
+		return err
+	}
+	note := func(key string, f Finding) {
+		state.Next++
+		state.Notes = append(state.Notes, Item{
+			ID: fmt.Sprintf("note-%d", state.Next), Pass: key, Severity: f.Severity, Tag: f.Tag,
+			Title: f.Title, Body: f.Body, Path: f.Path, Line: f.Line,
+		})
+	}
+	var inline []reviewComment
+	var inlineFindings []Finding
+	var inlineKeys []string
+	var failed []string
+	for _, p := range Passes {
+		raw, ok := results[p.Key]
+		if !ok {
+			failed = append(failed, p.Title)
+			continue
+		}
+		var res struct{ Findings []Finding }
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return err
+		}
+		for _, f := range res.Findings {
+			end := f.Line
+			if f.EndLine != nil {
+				end = *f.EndLine
+			}
+			shown := lines[f.Path]
+			if f.Severity == "minor" || !shown[f.Line] || !shown[end] || end < f.Line {
+				note(p.Key, f)
+				continue
+			}
+			rc := reviewComment{Path: f.Path, Line: end, Side: "RIGHT", Body: commentBody(p.Key, f)}
+			if end > f.Line {
+				rc.StartLine, rc.StartSide = f.Line, "RIGHT"
+			}
+			inline, inlineFindings, inlineKeys = append(inline, rc), append(inlineFindings, f), append(inlineKeys, p.Key)
+		}
+	}
+	if len(inline) > 0 {
+		review := map[string]any{
+			"commit_id": head,
+			"event":     "COMMENT",
+			"body":      fmt.Sprintf("Coda · %d new on `%s` · [summary](%s)", len(inline), head[:7], pr.Summary.HTMLURL),
+			"comments":  inline,
+		}
+		err := c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/reviews", c.Repo, pr.Number), review, nil)
+		var he *HTTPError
+		if errors.As(err, &he) && he.Status == 422 {
+			// GitHub refuses the whole review when one anchor is off its diff.
+			slog.Warn("inline review refused, keeping its findings as notes", "err", err)
+			for i, f := range inlineFindings {
+				note(inlineKeys[i], f)
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+
+	// Per-pass reviews from before the summary say only where it went.
+	for _, r := range pr.Reviews {
+		if strings.HasPrefix(r.Body, "## Coda ·") {
+			body := map[string]string{"body": fmt.Sprintf("Superseded by [Coda's summary](%s).", pr.Summary.HTMLURL)}
+			if err := c.Do(ctx, "PUT", fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d", c.Repo, pr.Number, r.ID), body, nil); err != nil {
+				return err
+			}
+		}
+	}
+
+	if raw, ok := results["walkthrough"]; ok {
+		state.Walkthrough = &Walkthrough{}
+		if err := json.Unmarshal(raw, state.Walkthrough); err != nil {
+			return err
+		}
+	}
+	if len(state.Fixed) > 100 {
+		state.Fixed = state.Fixed[len(state.Fixed)-100:]
+	}
+	word := fmt.Sprintf("Reviewed `%s`", head[:7])
+	if len(failed) > 0 {
+		// The failed passes review these commits again on the next push.
+		word = fmt.Sprintf("⚠️ Reviewed `%s`, but %s failed", head[:7], strings.Join(failed, " and "))
+	} else {
+		state.Reviewed = head
+	}
+	pr.State = state
+	if err := pr.LoadThreads(ctx, c, bot); err != nil {
+		return err
+	}
+	slog.Info("reviewed", "repo", c.Repo, "pr", pr.Number, "head", head[:7], "inline", len(inline), "notes", len(state.Notes), "fixed", len(state.Fixed))
+	return pr.WriteSummary(ctx, c, render(pr, word))
+}

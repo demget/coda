@@ -1,0 +1,37 @@
+<p align="center"><img src="assets/icon.png" alt="Coda" width="128"></p>
+
+# Coda
+
+Coda is a code review agent. Install its GitHub App on a repository and every pull request push gets reviewed by Codex on your own ChatGPT plan, with the whole codebase in reach.
+
+## What it does on a pull request
+
+- **Three passes per push:** Correctness (bugs, security, broken contracts, tests that cannot fail), Coupling (a rule changed in one place while its other copies keep the old behaviour) and Fit (a feature bolted beside the design it should have joined).
+- **Comments where they matter:** critical and major findings go on their lines, with a suggested change when the fix is a few lines; minor ones wait in the summary.
+- **Settles fixed findings:** on each push it checks its open findings against the new code, then replies "✅ Fixed in abc1234" and resolves each fixed thread.
+- **One summary comment, rewritten in place:** counts per pass and severity, a walkthrough of the change with a diagram, and collapsed lists of open, minor and fixed findings.
+- **Reviews only what's new:** after the first review, each push gets only its new commits reviewed, and Coda never repeats a finding it already raised.
+- **Learns from your reactions:** a 👎 on one of its comments keeps findings of that kind out of later reviews in that repository; a 👍 asks for more like it.
+- **Uses the repository's own rules:** it reads `AGENTS.md`, and a repository with its own `untangle` or `make-native` skill in `.agents/skills` gets reviewed with that instead of the built-in pass.
+
+It reviews pull requests by the repository's owner, members and collaborators, because Codex reads a pull request's text and a stranger's could try to steer it.
+
+## Run it
+
+1. Create a GitHub App with Contents and Pull requests set to read and write, subscribed to Pull request events, with its webhook pointing at `https://<host>/webhook`. Save its private key as `secrets/app.pem`, and write `secrets/webhook.env`:
+
+   ```sh
+   CODA_APP_ID=<app id>
+   CODA_WEBHOOK_SECRET=<the webhook secret>
+   ```
+
+2. Start it and sign Codex in. Use a sign-in of Coda's own: two machines sharing one would invalidate each other's tokens.
+
+   ```sh
+   docker compose up -d --build
+   docker compose exec coda codex login --device-auth
+   ```
+
+3. Install the app on a repository. Its open pull requests get reviewed right away, and every later push too. To review one by hand, run `docker compose exec coda coda review <owner/repo> <pr>`.
+
+Each Codex job's output is in `data/logs/<owner>/<repo>/`.
