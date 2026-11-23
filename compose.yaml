@@ -7,6 +7,11 @@ services:
     image: coda
     restart: unless-stopped
     init: true
+    # Codex sandboxes the commands it runs with bubblewrap, which needs user
+    # namespaces that Docker's default profiles refuse.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     ports:
       - 127.0.0.1:7475:7475
     env_file: secrets/webhook.env

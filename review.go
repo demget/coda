@@ -515,12 +515,15 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			var settled *Item
 			if i := slices.IndexFunc(pr.Threads, func(t Item) bool { return t.ID == f.ID && !t.Resolved }); i >= 0 {
 				t := pr.Threads[i]
-				reply := map[string]string{"body": fmt.Sprintf("✅ Fixed in %s: %s", head[:7], f.Evidence)}
-				if err := c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/comments/%d/replies", c.Repo, pr.Number, t.Comment), reply, nil); err != nil {
-					return err
-				}
+				// Resolving needs Contents write; a thread GitHub keeps open
+				// stays open here too, and is checked again next push.
 				resolve := `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }`
 				if err := c.GraphQL(ctx, resolve, map[string]any{"id": t.ID}, nil); err != nil {
+					slog.Warn("resolve fixed thread", "repo", c.Repo, "pr", pr.Number, "thread", t.URL, "err", err)
+					continue
+				}
+				reply := map[string]string{"body": fmt.Sprintf("✅ Fixed in %s: %s", head[:7], f.Evidence)}
+				if err := c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/comments/%d/replies", c.Repo, pr.Number, t.Comment), reply, nil); err != nil {
 					return err
 				}
 				settled = &t
