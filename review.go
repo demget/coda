@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"encoding/base64"
@@ -558,8 +559,10 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		}
 	}
 
-	// Critical and major findings go on their lines; minor ones, and any
-	// without a line in the diff, are kept as notes in the summary.
+	// Critical and major findings go on their lines; minor ones, any without
+	// a line in the diff, and any on lines a more severe finding of this push
+	// already takes, are kept as notes in the summary. Passes run blind to
+	// each other, so two on the same lines are usually one defect.
 	lines, err := Commentable(ctx, dir, base, head)
 	if err != nil {
 		return nil, err
@@ -571,9 +574,11 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			Title: f.Title, Body: f.Body, Path: f.Path, Line: f.Line,
 		})
 	}
-	var inline []reviewComment
-	var inlineFindings []Finding
-	var inlineKeys []string
+	type found struct {
+		key string
+		f   Finding
+	}
+	var all []found
 	var failed []string
 	for _, p := range Passes {
 		raw, ok := results[p.Key]
@@ -586,21 +591,34 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			return nil, err
 		}
 		for _, f := range res.Findings {
-			end := f.Line
-			if f.EndLine != nil {
-				end = *f.EndLine
-			}
-			shown := lines[f.Path]
-			if f.Severity == "minor" || !shown[f.Line] || !shown[end] || end < f.Line {
-				note(p.Key, f)
-				continue
-			}
-			rc := reviewComment{Path: f.Path, Line: end, Side: "RIGHT", Body: commentBody(p.Key, f)}
-			if end > f.Line {
-				rc.StartLine, rc.StartSide = f.Line, "RIGHT"
-			}
-			inline, inlineFindings, inlineKeys = append(inline, rc), append(inlineFindings, f), append(inlineKeys, p.Key)
+			all = append(all, found{p.Key, f})
 		}
+	}
+	slices.SortStableFunc(all, func(a, b found) int {
+		return slices.Index(severities, a.f.Severity) - slices.Index(severities, b.f.Severity)
+	})
+	var inline []reviewComment
+	var inlineFindings []Finding
+	var inlineKeys []string
+	for _, fd := range all {
+		f := fd.f
+		end := f.Line
+		if f.EndLine != nil {
+			end = *f.EndLine
+		}
+		shown := lines[f.Path]
+		taken := slices.ContainsFunc(inline, func(rc reviewComment) bool {
+			return rc.Path == f.Path && cmp.Or(rc.StartLine, rc.Line) <= end && f.Line <= rc.Line
+		})
+		if f.Severity == "minor" || !shown[f.Line] || !shown[end] || end < f.Line || taken {
+			note(fd.key, f)
+			continue
+		}
+		rc := reviewComment{Path: f.Path, Line: end, Side: "RIGHT", Body: commentBody(fd.key, f)}
+		if end > f.Line {
+			rc.StartLine, rc.StartSide = f.Line, "RIGHT"
+		}
+		inline, inlineFindings, inlineKeys = append(inline, rc), append(inlineFindings, f), append(inlineKeys, fd.key)
 	}
 	if len(inline) > 0 {
 		review := map[string]any{

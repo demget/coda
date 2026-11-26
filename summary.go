@@ -132,7 +132,7 @@ func render(pr *PR, word string) string {
 		line("\n</details>")
 	}
 	if len(notes) > 0 {
-		line("\n<details><summary><b>Minor and outside the diff</b> · %d</summary>\n", len(notes))
+		line("\n<details><summary><b>Minor, outside the diff or on lines already commented</b> · %d</summary>\n", len(notes))
 		for _, n := range notes {
 			line("<details><summary>%s %s · <code>%s:%d</code> · %s</summary>\n\n%s\n\n</details>",
 				icons[n.Severity], n.Title, n.Path, n.Line, passTitle(n.Pass), n.Body)
