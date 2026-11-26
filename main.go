@@ -80,6 +80,9 @@ func run() error {
 		return errors.New("CODA_ACCOUNTS is empty: name the GitHub accounts Coda serves")
 	}
 	q := &Queue{ctx: ctx, rv: rv, accounts: accounts, sem: make(chan struct{}, Parallel), runs: map[string]*review{}}
+	if err := q.evictAll(); err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook", q.Webhook(secret))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
@@ -157,11 +160,12 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
-		if r.Header.Get("X-GitHub-Event") != "pull_request" {
-			return
-		}
 		var ev struct {
-			Action      string
+			Action       string
+			Installation struct {
+				ID      int64
+				Account struct{ Login string }
+			}
 			PullRequest struct {
 				Number int
 				Head   struct {
@@ -179,12 +183,17 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 			slog.Error("webhook", "err", err)
 			return
 		}
+		if r.Header.Get("X-GitHub-Event") == "installation" && ev.Action == "created" {
+			q.evict(ev.Installation.ID, ev.Installation.Account.Login)
+			return
+		}
+		if r.Header.Get("X-GitHub-Event") != "pull_request" {
+			return
+		}
 		actions := []string{"opened", "synchronize", "reopened", "ready_for_review"}
 		head := ev.PullRequest.Head.Repo
 		switch {
 		case !slices.Contains(actions, ev.Action):
-		// The app is public so organisations can install it, but it spends
-		// the owner's plan only on the accounts they name.
 		case !slices.Contains(q.accounts, ev.Repository.Owner.Login):
 			slog.Warn("ignoring an account not in CODA_ACCOUNTS", "repo", ev.Repository.FullName)
 		// Codex reads a pull request's text, so only branches pushed to the
@@ -195,4 +204,33 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 			q.Push(ev.Repository.FullName, ev.PullRequest.Number)
 		}
 	}
+}
+
+// evict uninstalls the app from an account not in CODA_ACCOUNTS. The app is
+// public so the owner's organisations can install it, and GitHub lets anyone
+// install a public app, so Coda removes itself from everyone else.
+func (q *Queue) evict(id int64, account string) {
+	if slices.Contains(q.accounts, account) {
+		return
+	}
+	if err := q.rv.App.as(q.ctx, "DELETE", fmt.Sprintf("/app/installations/%d", id), nil, nil); err != nil {
+		slog.Error("uninstall from an account not in CODA_ACCOUNTS", "account", account, "err", err)
+		return
+	}
+	slog.Warn("uninstalled from an account not in CODA_ACCOUNTS", "account", account)
+}
+
+// evictAll sweeps the installations made while Coda was not listening.
+func (q *Queue) evictAll() error {
+	var installs []struct {
+		ID      int64
+		Account struct{ Login string }
+	}
+	if err := q.rv.App.as(q.ctx, "GET", "/app/installations?per_page=100", nil, &installs); err != nil {
+		return err
+	}
+	for _, in := range installs {
+		q.evict(in.ID, in.Account.Login)
+	}
+	return nil
 }
