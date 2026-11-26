@@ -362,7 +362,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) error {
 			items = append(items, fmt.Sprintf("### %s\n\n%s · `%s:%d`\n\n%s", it.ID, it.Pass, it.Path, it.Line, it.Body))
 		}
 		jobs["check"] = job{"check.md", map[string]any{
-			"Number": number, "Head": head, "Since": last, "Items": strings.Join(items, "\n\n"),
+			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
 		}, checkSchema, CheckEffort}
 	}
 	jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
