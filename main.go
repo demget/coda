@@ -174,6 +174,10 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 					}
 				}
 			} `json:"pull_request"`
+			CheckRun struct {
+				Name         string
+				PullRequests []struct{ Number int } `json:"pull_requests"`
+			} `json:"check_run"`
 			Repository struct {
 				FullName string `json:"full_name"`
 				Owner    struct{ Login string }
@@ -185,6 +189,16 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 		}
 		if r.Header.Get("X-GitHub-Event") == "installation" && ev.Action == "created" {
 			q.evict(ev.Installation.ID, ev.Installation.Account.Login)
+			return
+		}
+		// The Re-run button on Coda's check, such as after a review that
+		// failed or a restart cut short. GitHub sends it only to the app that
+		// made the check, and Coda makes one only on a PR it reviews.
+		if r.Header.Get("X-GitHub-Event") == "check_run" && ev.Action == "rerequested" &&
+			ev.CheckRun.Name == CheckName && slices.Contains(q.accounts, ev.Repository.Owner.Login) {
+			for _, pr := range ev.CheckRun.PullRequests {
+				q.Push(ev.Repository.FullName, pr.Number)
+			}
 			return
 		}
 		if r.Header.Get("X-GitHub-Event") != "pull_request" {

@@ -299,7 +299,7 @@ type Reviewer struct {
 
 // Review brings one pull request up to date: it settles the findings the
 // new commits fixed, posts the new ones, and rewrites the summary.
-func (rv *Reviewer) Review(ctx context.Context, repo string, number int) error {
+func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err error) {
 	c, err := rv.App.Repo(ctx, repo)
 	if err != nil {
 		return err
@@ -310,9 +310,22 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) error {
 	}
 	head, base, last := pr.Data.Head.SHA, pr.Data.Base.SHA, pr.LastReviewed()
 	if last == head {
+		// A re-requested check, or a head reviewed before Coda kept one.
 		slog.Info("already reviewed", "repo", repo, "pr", number, "head", head[:7])
+		check(ctx, c, 0, head, finished(pr, head, nil))
 		return nil
 	}
+	run := check(ctx, c, 0, head, CheckRun{Status: "in_progress", Output: CheckOutput{
+		Title: fmt.Sprintf("Reviewing %s", head[:7]), Summary: "Coda is reviewing this head.",
+	}})
+	defer func() {
+		// A review cancelled by a newer push leaves its old head's check alone.
+		if err != nil && ctx.Err() == nil {
+			check(ctx, c, run, head, CheckRun{Status: "completed", Conclusion: "neutral", Output: CheckOutput{
+				Title: fmt.Sprintf("Could not review %s", head[:7]), Summary: "Coda's review failed; its logs say why. Re-run this check to try again.",
+			}})
+		}
+	}()
 	dir, done, err := rv.Repos.Checkout(ctx, c, head, base)
 	if err != nil {
 		return err
@@ -394,7 +407,12 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) error {
 	if c, err = rv.App.Repo(ctx, repo); err != nil {
 		return err
 	}
-	return post(ctx, c, rv.App.Bot, pr, dir, base, head, results)
+	failed, err := post(ctx, c, rv.App.Bot, pr, dir, base, head, results)
+	if err != nil {
+		return err
+	}
+	check(ctx, c, run, head, finished(pr, head, failed))
+	return nil
 }
 
 type job struct {
@@ -499,7 +517,9 @@ type reviewComment struct {
 	Body      string `json:"body"`
 }
 
-func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage) error {
+// post settles fixed findings, posts the new ones and rewrites the summary. It
+// returns the passes that failed.
+func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage) ([]string, error) {
 	state := pr.State
 
 	// Settle what the new commits fixed: a thread gets a reply and is
@@ -509,7 +529,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			Fixed []struct{ ID, Evidence string }
 		}
 		if err := json.Unmarshal(raw, &check); err != nil {
-			return err
+			return nil, err
 		}
 		for _, f := range check.Fixed {
 			var settled *Item
@@ -524,7 +544,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 				}
 				reply := map[string]string{"body": fmt.Sprintf("✅ Fixed in %s: %s", head[:7], f.Evidence)}
 				if err := c.Do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/comments/%d/replies", c.Repo, pr.Number, t.Comment), reply, nil); err != nil {
-					return err
+					return nil, err
 				}
 				settled = &t
 			} else if i := slices.IndexFunc(state.Notes, func(n Item) bool { return n.ID == f.ID }); i >= 0 {
@@ -542,7 +562,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 	// without a line in the diff, are kept as notes in the summary.
 	lines, err := Commentable(ctx, dir, base, head)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	note := func(key string, f Finding) {
 		state.Next++
@@ -563,7 +583,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		}
 		var res struct{ Findings []Finding }
 		if err := json.Unmarshal(raw, &res); err != nil {
-			return err
+			return nil, err
 		}
 		for _, f := range res.Findings {
 			end := f.Line
@@ -598,7 +618,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 				note(inlineKeys[i], f)
 			}
 		} else if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -607,7 +627,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		if strings.HasPrefix(r.Body, "## Coda ·") {
 			body := map[string]string{"body": fmt.Sprintf("Superseded by [Coda's summary](%s).", pr.Summary.HTMLURL)}
 			if err := c.Do(ctx, "PUT", fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d", c.Repo, pr.Number, r.ID), body, nil); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -615,7 +635,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 	if raw, ok := results["walkthrough"]; ok {
 		state.Walkthrough = &Walkthrough{}
 		if err := json.Unmarshal(raw, state.Walkthrough); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(state.Fixed) > 100 {
@@ -630,8 +650,8 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 	}
 	pr.State = state
 	if err := pr.LoadThreads(ctx, c, bot); err != nil {
-		return err
+		return nil, err
 	}
 	slog.Info("reviewed", "repo", c.Repo, "pr", pr.Number, "head", head[:7], "inline", len(inline), "notes", len(state.Notes), "fixed", len(state.Fixed))
-	return pr.WriteSummary(ctx, c, render(pr, word))
+	return failed, pr.WriteSummary(ctx, c, render(pr, word))
 }
