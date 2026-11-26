@@ -116,13 +116,6 @@ type Comment struct {
 	User    struct{ Login string }
 }
 
-type Review struct {
-	ID       int64
-	Body     string
-	CommitID string `json:"commit_id"`
-	User     struct{ Login string }
-}
-
 // PR is a pull request as Coda left it.
 type PR struct {
 	Number int
@@ -139,7 +132,6 @@ type PR struct {
 	Summary *Comment
 	State   State
 	Threads []Item
-	Reviews []Review
 }
 
 const summaryMark = "<!-- coda:summary -->"
@@ -199,10 +191,6 @@ func LoadPR(ctx context.Context, c *Client, bot string, number int) (*PR, error)
 			break
 		}
 	}
-	if err := c.All(ctx, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", c.Repo, number), &pr.Reviews); err != nil {
-		return nil, err
-	}
-	pr.Reviews = slices.DeleteFunc(pr.Reviews, func(r Review) bool { return r.User.Login != bot })
 	return pr, pr.LoadThreads(ctx, c, bot)
 }
 
@@ -254,16 +242,7 @@ func (pr *PR) LoadThreads(ctx context.Context, c *Client, bot string) error {
 }
 
 // LastReviewed is the head Coda last finished reviewing.
-func (pr *PR) LastReviewed() string {
-	if pr.State.Reviewed != "" {
-		return pr.State.Reviewed
-	}
-	// Reviews from before the summary existed carry the commit they read.
-	if n := len(pr.Reviews); n > 0 {
-		return pr.Reviews[n-1].CommitID
-	}
-	return ""
-}
+func (pr *PR) LastReviewed() string { return pr.State.Reviewed }
 
 func (pr *PR) Open() []Item {
 	var open []Item
@@ -632,16 +611,6 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			}
 		} else if err != nil {
 			return nil, err
-		}
-	}
-
-	// Per-pass reviews from before the summary say only where it went.
-	for _, r := range pr.Reviews {
-		if strings.HasPrefix(r.Body, "## Coda ·") {
-			body := map[string]string{"body": fmt.Sprintf("Superseded by [Coda's summary](%s).", pr.Summary.HTMLURL)}
-			if err := c.Do(ctx, "PUT", fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d", c.Repo, pr.Number, r.ID), body, nil); err != nil {
-				return nil, err
-			}
 		}
 	}
 
