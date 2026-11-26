@@ -7,4 +7,4 @@ Coda is a code review agent: a GitHub App whose server reviews every pull reques
 - **Code is the source of truth.** There is no `docs/` folder; the package comment in `main.go` documents how to run it, and comments explain only what the code cannot.
 - **The standard library only.** Coda has no Go dependencies; keep it that way unless one saves real complexity.
 - **Prompts are behaviour.** `prompts/` and `passes/` decide what Coda says on every pull request. Change them with the same care as code, and judge a change by rerunning Coda on a real pull request (`coda review <owner/repo> <pr>`).
-- **A repository's own skills win.** A repository with `.agents/skills/untangle` or `.agents/skills/make-native` reviews with those instead of `passes/`, so keep `passes/` generic.
+- **Coda reviews code, never product.** `passes/` serve every repository the same way, so keep them generic, and keep product decisions (what users see, get or pay) out of what any pass may report.

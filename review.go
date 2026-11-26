@@ -36,15 +36,13 @@ var prompts = template.Must(template.ParseFS(files, "prompts/*.md"))
 // Pass is one of the three reviews Coda runs on every push.
 type Pass struct {
 	Key, Title string
-	// Skill is the repository's own skill that replaces the built-in
-	// instructions when the repository has it.
-	Skill, Builtin string
+	File       string // its instructions, in passes/
 }
 
 var Passes = []Pass{
-	{"correctness", "Correctness", "", "passes/correctness.md"},
-	{"coupling", "Coupling", ".agents/skills/untangle/SKILL.md", "passes/untangle.md"},
-	{"fit", "Fit", ".agents/skills/make-native/SKILL.md", "passes/make-native.md"},
+	{"correctness", "Correctness", "passes/correctness.md"},
+	{"coupling", "Coupling", "passes/untangle.md"},
+	{"fit", "Fit", "passes/make-native.md"},
 }
 
 func passTitle(key string) string {
@@ -356,10 +354,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		prior = append(prior, fmt.Sprintf("- %s · %s (fixed)", f.Pass, f.Title))
 	}
 	for _, p := range Passes {
-		instructions, err := os.ReadFile(filepath.Join(dir, p.Skill))
-		if p.Skill == "" || err != nil {
-			instructions, _ = files.ReadFile(p.Builtin)
-		}
+		instructions, _ := files.ReadFile(p.File)
 		body := pr.Data.Body
 		if body == "" {
 			body = "(empty)"
