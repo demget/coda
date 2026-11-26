@@ -14,15 +14,16 @@ Coda is a code review agent. Install its GitHub App on a repository and every pu
 - **Learns from your reactions:** a 👎 on one of its comments keeps findings of that kind out of later reviews in that repository; a 👍 asks for more like it.
 - **Uses the repository's own rules:** it reads `AGENTS.md`, and a repository with its own `untangle` or `make-native` skill in `.agents/skills` gets reviewed with that instead of the built-in pass.
 
-It reviews pull requests by the repository's owner, members and collaborators, because Codex reads a pull request's text and a stranger's could try to steer it.
+It reviews pull requests whose branch is in the repository itself, so their author can push to it, and skips forks, because Codex reads a pull request's text and a stranger's could try to steer it. It serves only the GitHub accounts named in `CODA_ACCOUNTS`, so a public app that anyone can install still spends your plan only on your repositories.
 
 ## Run it
 
-1. Create a GitHub App with Contents and Pull requests set to read and write, subscribed to Pull request events, with its webhook pointing at `https://<host>/webhook`. Save its private key as `secrets/app.pem`, and write `secrets/webhook.env`:
+1. Create a GitHub App with Contents and Pull requests set to read and write, subscribed to Pull request events, with its webhook pointing at `https://<host>/webhook`. Make it public if an organisation will install it. Save its private key as `secrets/app.pem`, and write `secrets/webhook.env`:
 
    ```sh
    CODA_APP_ID=<app id>
    CODA_WEBHOOK_SECRET=<the webhook secret>
+   CODA_ACCOUNTS=<your user>,<an organisation>
    ```
 
 2. Start it and sign Codex in. Use a sign-in of Coda's own: two machines sharing one would invalidate each other's tokens.
@@ -32,6 +33,6 @@ It reviews pull requests by the repository's owner, members and collaborators, b
    docker compose exec coda codex login --device-auth
    ```
 
-3. Install the app on a repository. Its open pull requests get reviewed right away, and every later push too. To review one by hand, run `docker compose exec coda coda review <owner/repo> <pr>`.
+3. Install the app on a repository. Every push to a pull request from then on gets reviewed. To review one now, such as a pull request opened before the install, run `docker compose exec coda coda review <owner/repo> <pr>`.
 
 Each Codex job's output is in `data/logs/<owner>/<repo>/`.

@@ -6,7 +6,8 @@
 //	coda                      serve GitHub's webhooks
 //	coda review <repo> <pr>   review one pull request now, such as coda review demget/nim 1
 //
-// It reads CODA_APP_ID, CODA_PRIVATE_KEY_FILE and CODA_WEBHOOK_SECRET, keeps
+// It reads CODA_APP_ID, CODA_PRIVATE_KEY_FILE, CODA_WEBHOOK_SECRET and
+// CODA_ACCOUNTS, the comma-separated GitHub accounts it serves; keeps
 // its clones and Codex logs in CODA_DATA (default /data), and listens on
 // CODA_ADDR (default :7475). Codex must be signed in for CODEX_HOME.
 package main
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -73,7 +75,11 @@ func run() error {
 	if secret == "" {
 		return errors.New("CODA_WEBHOOK_SECRET is empty")
 	}
-	q := &Queue{ctx: ctx, rv: rv, sem: make(chan struct{}, Parallel), runs: map[string]*review{}}
+	accounts := strings.FieldsFunc(os.Getenv("CODA_ACCOUNTS"), func(r rune) bool { return r == ',' || r == ' ' })
+	if len(accounts) == 0 {
+		return errors.New("CODA_ACCOUNTS is empty: name the GitHub accounts Coda serves")
+	}
+	q := &Queue{ctx: ctx, rv: rv, accounts: accounts, sem: make(chan struct{}, Parallel), runs: map[string]*review{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook", q.Webhook(secret))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
@@ -94,11 +100,12 @@ func run() error {
 // Queue runs reviews in the background, at most Parallel at once and one
 // per pull request: a push cancels the review of the push before it.
 type Queue struct {
-	ctx  context.Context
-	rv   *Reviewer
-	sem  chan struct{}
-	mu   sync.Mutex
-	runs map[string]*review
+	ctx      context.Context
+	rv       *Reviewer
+	accounts []string // the GitHub accounts whose repositories Coda serves
+	sem      chan struct{}
+	mu       sync.Mutex
+	runs     map[string]*review
 }
 
 type review struct{ cancel context.CancelFunc }
@@ -136,16 +143,6 @@ func (q *Queue) Push(repo string, number int) {
 	}()
 }
 
-// trusted are the authors whose pull requests Coda reviews. Codex reads a
-// pull request's text, so a stranger's could try to steer it.
-var trusted = []string{"OWNER", "MEMBER", "COLLABORATOR"}
-
-type pull struct {
-	Number            int
-	Draft             bool
-	AuthorAssociation string `json:"author_association"`
-}
-
 func (q *Queue) Webhook(secret string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 25<<20))
@@ -159,59 +156,43 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 			http.Error(w, "bad signature", http.StatusUnauthorized)
 			return
 		}
-		var ev struct {
-			Action      string
-			PullRequest pull `json:"pull_request"`
-			Repository  struct {
-				FullName string `json:"full_name"`
-			}
-			Repositories []struct {
-				FullName string `json:"full_name"`
-			}
-			RepositoriesAdded []struct {
-				FullName string `json:"full_name"`
-			} `json:"repositories_added"`
-		}
-		if err := json.Unmarshal(body, &ev); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		w.WriteHeader(http.StatusAccepted)
+		if r.Header.Get("X-GitHub-Event") != "pull_request" {
 			return
 		}
-		switch r.Header.Get("X-GitHub-Event") {
-		case "pull_request":
-			actions := []string{"opened", "synchronize", "reopened", "ready_for_review"}
-			if slices.Contains(actions, ev.Action) && slices.Contains(trusted, ev.PullRequest.AuthorAssociation) {
-				q.Push(ev.Repository.FullName, ev.PullRequest.Number)
-			}
-		// A repository Coda is newly installed on gets its open pull requests reviewed.
-		case "installation":
-			if ev.Action == "created" {
-				for _, repo := range ev.Repositories {
-					go q.PushOpen(repo.FullName)
+		var ev struct {
+			Action      string
+			PullRequest struct {
+				Number int
+				Head   struct {
+					Repo *struct {
+						FullName string `json:"full_name"`
+					}
 				}
-			}
-		case "installation_repositories":
-			for _, repo := range ev.RepositoriesAdded {
-				go q.PushOpen(repo.FullName)
+			} `json:"pull_request"`
+			Repository struct {
+				FullName string `json:"full_name"`
+				Owner    struct{ Login string }
 			}
 		}
-		w.WriteHeader(http.StatusAccepted)
-	}
-}
-
-func (q *Queue) PushOpen(repo string) {
-	c, err := q.rv.App.Repo(q.ctx, repo)
-	if err != nil {
-		slog.Error("list open pull requests", "repo", repo, "err", err)
-		return
-	}
-	var pulls []pull
-	if err := c.All(q.ctx, "/repos/"+repo+"/pulls?state=open&per_page=100", &pulls); err != nil {
-		slog.Error("list open pull requests", "repo", repo, "err", err)
-		return
-	}
-	for _, p := range pulls {
-		if slices.Contains(trusted, p.AuthorAssociation) {
-			q.Push(repo, p.Number)
+		if err := json.Unmarshal(body, &ev); err != nil {
+			slog.Error("webhook", "err", err)
+			return
+		}
+		actions := []string{"opened", "synchronize", "reopened", "ready_for_review"}
+		head := ev.PullRequest.Head.Repo
+		switch {
+		case !slices.Contains(actions, ev.Action):
+		// The app is public so organisations can install it, but it spends
+		// the owner's plan only on the accounts they name.
+		case !slices.Contains(q.accounts, ev.Repository.Owner.Login):
+			slog.Warn("ignoring an account not in CODA_ACCOUNTS", "repo", ev.Repository.FullName)
+		// Codex reads a pull request's text, so only branches pushed to the
+		// repository itself, by someone who can write to it, get reviewed.
+		case head == nil || head.FullName != ev.Repository.FullName:
+			slog.Info("ignoring a pull request from a fork", "repo", ev.Repository.FullName, "pr", ev.PullRequest.Number)
+		default:
+			q.Push(ev.Repository.FullName, ev.PullRequest.Number)
 		}
 	}
 }
