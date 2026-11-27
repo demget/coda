@@ -80,9 +80,11 @@ func run() error {
 		return errors.New("CODA_ACCOUNTS is empty: name the GitHub accounts Coda serves")
 	}
 	q := &Queue{ctx: ctx, rv: rv, accounts: accounts, sem: make(chan struct{}, Parallel), runs: map[string]*review{}}
-	if err := q.evictAll(); err != nil {
-		return err
-	}
+	go func() {
+		if err := q.sweep(); err != nil {
+			slog.Error("startup sweep", "err", err)
+		}
+	}()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook", q.Webhook(secret))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
@@ -234,8 +236,10 @@ func (q *Queue) evict(id int64, account string) {
 	slog.Warn("uninstalled from an account not in CODA_ACCOUNTS", "account", account)
 }
 
-// evictAll sweeps the installations made while Coda was not listening.
-func (q *Queue) evictAll() error {
+// sweep catches up on what happened while Coda was down: it uninstalls from
+// accounts it does not serve, and re-runs the reviews a restart cut short,
+// whose Coda check is still in progress on an open pull request's head.
+func (q *Queue) sweep() error {
 	var installs []struct {
 		ID      int64
 		Account struct{ Login string }
@@ -244,7 +248,50 @@ func (q *Queue) evictAll() error {
 		return err
 	}
 	for _, in := range installs {
-		q.evict(in.ID, in.Account.Login)
+		if !slices.Contains(q.accounts, in.Account.Login) {
+			q.evict(in.ID, in.Account.Login)
+			continue
+		}
+		c, err := q.rv.App.Installation(q.ctx, in.ID)
+		if err != nil {
+			return err
+		}
+		var repos struct {
+			Repositories []struct {
+				FullName string `json:"full_name"`
+			}
+		}
+		if err := c.Do(q.ctx, "GET", "/installation/repositories?per_page=100", nil, &repos); err != nil {
+			return err
+		}
+		for _, r := range repos.Repositories {
+			var pulls []struct {
+				Number int
+				Head   struct{ SHA string }
+			}
+			if err := c.All(q.ctx, "/repos/"+r.FullName+"/pulls?state=open&per_page=100", &pulls); err != nil {
+				return err
+			}
+			for _, p := range pulls {
+				var runs struct {
+					CheckRuns []struct {
+						Status string
+						App    struct{ ID int64 }
+					} `json:"check_runs"`
+				}
+				path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=latest", r.FullName, p.Head.SHA, CheckName)
+				if err := c.Do(q.ctx, "GET", path, nil, &runs); err != nil {
+					return err
+				}
+				for _, run := range runs.CheckRuns {
+					if fmt.Sprint(run.App.ID) == q.rv.App.ID && run.Status != "completed" {
+						slog.Info("resuming a review a restart cut short", "repo", r.FullName, "pr", p.Number)
+						q.Push(r.FullName, p.Number)
+						break
+					}
+				}
+			}
+		}
 	}
 	return nil
 }

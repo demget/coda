@@ -73,12 +73,21 @@ func (a *App) Repo(ctx context.Context, repo string) (*Client, error) {
 	if err := a.as(ctx, "GET", "/repos/"+repo+"/installation", nil, &inst); err != nil {
 		return nil, err
 	}
-	var tok struct{ Token string }
-	path := fmt.Sprintf("/app/installations/%d/access_tokens", inst.ID)
-	if err := a.as(ctx, "POST", path, nil, &tok); err != nil {
+	c, err := a.Installation(ctx, inst.ID)
+	if err != nil {
 		return nil, err
 	}
-	return &Client{Repo: repo, Token: tok.Token}, nil
+	c.Repo = repo
+	return c, nil
+}
+
+// Installation returns a client for every repository of one installation.
+func (a *App) Installation(ctx context.Context, id int64) (*Client, error) {
+	var tok struct{ Token string }
+	if err := a.as(ctx, "POST", fmt.Sprintf("/app/installations/%d/access_tokens", id), nil, &tok); err != nil {
+		return nil, err
+	}
+	return &Client{Token: tok.Token}, nil
 }
 
 // Client calls the API for one repository as the app's installation.
