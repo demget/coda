@@ -66,6 +66,12 @@ type Finding struct {
 	Suggestion *string `json:"suggestion"`
 }
 
+// PassResult is what one pass returns.
+type PassResult struct {
+	Summary  string    `json:"summary"`
+	Findings []Finding `json:"findings"`
+}
+
 // Item is a finding Coda already raised: a review thread, or a note kept in
 // the summary.
 type Item struct {
@@ -399,6 +405,9 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := dedupe(ctx, dir, filepath.Join(rv.Logs, repo, fmt.Sprintf("%d-%s-dedupe.log", number, head[:7])), number, head, results); err != nil {
+		return err
+	}
 
 	// A review can outlast the token that started it.
 	if c, err = rv.App.Repo(ctx, repo); err != nil {
@@ -409,6 +418,58 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		return err
 	}
 	check(ctx, c, run, head, finished(pr, head, failed))
+	return nil
+}
+
+// dedupe drops, from the passes' results, findings that report a defect
+// another pass's finding already reports. A failed dedupe keeps them all.
+func dedupe(ctx context.Context, dir, log string, number int, head string, results map[string]json.RawMessage) error {
+	parsed := map[string]*PassResult{}
+	var items []string
+	for _, p := range Passes {
+		raw, ok := results[p.Key]
+		if !ok {
+			continue
+		}
+		parsed[p.Key] = &PassResult{}
+		if err := json.Unmarshal(raw, parsed[p.Key]); err != nil {
+			return err
+		}
+		for i, f := range parsed[p.Key].Findings {
+			items = append(items, fmt.Sprintf("### %s-%d\n\n%s · %s · `%s:%d` · **%s**\n\n%s", p.Key, i, f.Severity, f.Tag, f.Path, f.Line, f.Title, f.Body))
+		}
+	}
+	if len(items) < 2 {
+		return nil
+	}
+	out, err := job{"dedupe.md", map[string]any{
+		"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
+	}, dedupeSchema, WalkEffort}.run(ctx, dir, log)
+	if err != nil {
+		slog.Error("dedupe failed, posting every finding", "err", err, "log", log)
+		return nil
+	}
+	var res struct{ Duplicates []string }
+	if err := json.Unmarshal(out, &res); err != nil {
+		return err
+	}
+	for key, r := range parsed {
+		var kept []Finding
+		for i, f := range r.Findings {
+			if !slices.Contains(res.Duplicates, fmt.Sprintf("%s-%d", key, i)) {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == len(r.Findings) {
+			continue
+		}
+		r.Findings = kept
+		raw, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		results[key] = raw
+	}
 	return nil
 }
 

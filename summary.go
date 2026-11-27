@@ -29,6 +29,8 @@ var checkSchema = object(map[string]any{
 	"fixed": array(object(map[string]any{"id": str, "evidence": str})),
 })
 
+var dedupeSchema = object(map[string]any{"duplicates": array(str)})
+
 var walkSchema = object(map[string]any{
 	"groups":  array(object(map[string]any{"files": array(str), "change": str})),
 	"diagram": map[string]any{"type": []string{"string", "null"}},
