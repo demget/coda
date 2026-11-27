@@ -22,7 +22,7 @@ import (
 
 const (
 	Model  = "gpt-6.2-sol"
-	Effort = "medium"
+	Effort = "high"
 	// The passes decide how long the Coda check stays pending, so they get
 	// the Ultrafast tier; the other jobs finish well inside them, or after
 	// them in seconds, on the cheaper Fast tier.
