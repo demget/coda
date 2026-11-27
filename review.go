@@ -21,11 +21,13 @@ import (
 )
 
 const (
-	Model       = "gpt-6.2-sol"
-	Effort      = "ultra"    // the three review passes
-	CheckEffort = "high"     // whether open findings were fixed
-	WalkEffort  = "medium"   // the walkthrough
-	Tier        = "priority" // Codex's Fast tier
+	Model  = "gpt-6.2-sol"
+	Effort = "medium"
+	// The passes decide how long the Coda check stays pending, so they get
+	// the Ultrafast tier; the other jobs finish well inside them, or after
+	// them in seconds, on the cheaper Fast tier.
+	PassTier = "ultrafast"
+	Tier     = "priority"
 )
 
 //go:embed passes prompts
@@ -372,7 +374,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
 			"Ignored": strings.Join(skipped, ", "),
-		}, findingsSchema, Effort}
+		}, findingsSchema, PassTier}
 	}
 	if open := pr.Open(); last != "" && len(open) > 0 {
 		var items []string
@@ -381,11 +383,11 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		}
 		jobs["check"] = job{"check.md", map[string]any{
 			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-		}, checkSchema, CheckEffort}
+		}, checkSchema, Tier}
 	}
 	jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
 		"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
-	}, walkSchema, WalkEffort}
+	}, walkSchema, Tier}
 
 	results := map[string]json.RawMessage{}
 	var mu sync.Mutex
@@ -446,7 +448,7 @@ func dedupe(ctx context.Context, dir, log string, number int, head string, resul
 	}
 	out, err := job{"dedupe.md", map[string]any{
 		"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-	}, dedupeSchema, WalkEffort}.run(ctx, dir, log)
+	}, dedupeSchema, Tier}.run(ctx, dir, log)
 	if err != nil {
 		slog.Error("dedupe failed, posting every finding", "err", err, "log", log)
 		return nil
@@ -479,7 +481,7 @@ type job struct {
 	prompt string
 	data   map[string]any
 	schema map[string]any
-	effort string
+	tier   string
 }
 
 func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, error) {
@@ -507,8 +509,8 @@ func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, err
 	cmd := exec.CommandContext(ctx, "codex", "exec",
 		"-C", dir,
 		"-m", Model,
-		"-c", "model_reasoning_effort="+j.effort,
-		"-c", "service_tier="+Tier,
+		"-c", "model_reasoning_effort="+Effort,
+		"-c", "service_tier="+j.tier,
 		"--sandbox", "read-only",
 		"--color", "never",
 		"--output-schema", filepath.Join(tmp, "schema.json"),
