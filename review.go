@@ -299,7 +299,9 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		check(ctx, c, 0, head, finished(pr, head, nil))
 		return nil
 	}
-	run := check(ctx, c, 0, head, CheckRun{Status: "in_progress", Output: CheckOutput{
+	// Without its own link, a check links to the app's homepage.
+	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
+	run := check(ctx, c, 0, head, CheckRun{Status: "in_progress", DetailsURL: prURL, Output: CheckOutput{
 		Title: fmt.Sprintf("Reviewing %s", head[:7]), Summary: "Coda is reviewing this head.",
 	}})
 	defer func() {
