@@ -15,6 +15,8 @@ Coda is a code review agent. Install its GitHub App on a repository and every pu
 - **Learns from your reactions:** a 👎 on one of its comments keeps findings of that kind out of later reviews in that repository; a 👍 asks for more like it.
 - **Reviews code, not product:** what users see, get or pay is the owner's call, so Coda takes it as decided and reports only where the code fails at what it already does. A choice the pull request says was made on purpose is never a finding. It reads the repository's `AGENTS.md` for its conventions.
 
+To keep Coda off files you review yourself, such as release notes or copy, list them in `.coda/ignore` on the default branch, one per line: `version/changelog/` skips a folder, `*.md` a pattern. A pull request that changes only those files gets a green check and no comments, and findings on them are dropped from any other review.
+
 It reviews pull requests whose branch is in the repository itself, so their author can push to it, and skips forks, because Codex reads a pull request's text and a stranger's could try to steer it. It serves only the GitHub accounts named in `CODA_ACCOUNTS`, so a public app that anyone can install still spends your plan only on your repositories.
 
 ## Run it

@@ -309,6 +309,27 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		return err
 	}
 	defer done()
+	ignore := readIgnore(ctx, dir, base)
+	changed, err := git(ctx, dir, "diff", "--name-only", base+"..."+head)
+	if err != nil {
+		return err
+	}
+	var skipped []string
+	reviewed := 0
+	for file := range strings.Lines(changed) {
+		if file = strings.TrimSpace(file); ignore.Match(file) {
+			skipped = append(skipped, file)
+		} else if file != "" {
+			reviewed++
+		}
+	}
+	if reviewed == 0 {
+		slog.Info("only ignored files changed", "repo", repo, "pr", number, "head", head[:7])
+		check(ctx, c, run, head, CheckRun{Status: "completed", Conclusion: "success", Output: CheckOutput{
+			Title: "Nothing for Coda to review", Summary: "Every file this pull request changes is in `.coda/ignore`.",
+		}})
+		return nil
+	}
 	if err := pr.WriteSummary(ctx, c, status(pr, fmt.Sprintf("⏳ Reviewing `%s`…", head[:7]))); err != nil {
 		return err
 	}
@@ -342,6 +363,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 			"Title": p.Title, "Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
 			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
+			"Ignored": strings.Join(skipped, ", "),
 		}, findingsSchema, Effort}
 	}
 	if open := pr.Open(); last != "" && len(open) > 0 {
@@ -382,7 +404,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if c, err = rv.App.Repo(ctx, repo); err != nil {
 		return err
 	}
-	failed, err := post(ctx, c, rv.App.Bot, pr, dir, base, head, results)
+	failed, err := post(ctx, c, rv.App.Bot, pr, dir, base, head, results, ignore)
 	if err != nil {
 		return err
 	}
@@ -494,7 +516,7 @@ type reviewComment struct {
 
 // post settles fixed findings, posts the new ones and rewrites the summary. It
 // returns the passes that failed.
-func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage) ([]string, error) {
+func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage, ignore Ignore) ([]string, error) {
 	state := pr.State
 
 	// Settle what the new commits fixed: a thread gets a reply and is
@@ -565,7 +587,9 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 			return nil, err
 		}
 		for _, f := range res.Findings {
-			all = append(all, found{p.Key, f})
+			if !ignore.Match(f.Path) {
+				all = append(all, found{p.Key, f})
+			}
 		}
 	}
 	slices.SortStableFunc(all, func(a, b found) int {
