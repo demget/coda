@@ -23,11 +23,7 @@ import (
 const (
 	Model  = "gpt-6.2-sol"
 	Effort = "high"
-	// The passes decide how long the Coda check stays pending, so they get
-	// the Ultrafast tier; the other jobs finish well inside them, or after
-	// them in seconds, on the cheaper Fast tier.
-	PassTier = "ultrafast"
-	Tier     = "priority"
+	Tier   = "priority" // Codex's Fast tier
 )
 
 //go:embed passes prompts
@@ -374,7 +370,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
 			"Ignored": strings.Join(skipped, ", "),
-		}, findingsSchema, PassTier}
+		}, findingsSchema}
 	}
 	if open := pr.Open(); last != "" && len(open) > 0 {
 		var items []string
@@ -383,11 +379,11 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		}
 		jobs["check"] = job{"check.md", map[string]any{
 			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-		}, checkSchema, Tier}
+		}, checkSchema}
 	}
 	jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
 		"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
-	}, walkSchema, Tier}
+	}, walkSchema}
 
 	results := map[string]json.RawMessage{}
 	var mu sync.Mutex
@@ -448,7 +444,7 @@ func dedupe(ctx context.Context, dir, log string, number int, head string, resul
 	}
 	out, err := job{"dedupe.md", map[string]any{
 		"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-	}, dedupeSchema, Tier}.run(ctx, dir, log)
+	}, dedupeSchema}.run(ctx, dir, log)
 	if err != nil {
 		slog.Error("dedupe failed, posting every finding", "err", err, "log", log)
 		return nil
@@ -481,7 +477,6 @@ type job struct {
 	prompt string
 	data   map[string]any
 	schema map[string]any
-	tier   string
 }
 
 func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, error) {
@@ -510,7 +505,7 @@ func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, err
 		"-C", dir,
 		"-m", Model,
 		"-c", "model_reasoning_effort="+Effort,
-		"-c", "service_tier="+j.tier,
+		"-c", "service_tier="+Tier,
 		"--sandbox", "read-only",
 		"--color", "never",
 		"--output-schema", filepath.Join(tmp, "schema.json"),
