@@ -57,8 +57,8 @@ Return the JSON your output schema describes.
   - `path`, `line`, `end_line`: the file from the repository root and the line range on the head side. Anchor on a line the pull request adds or changes; a finding about code it did not touch goes on the changed line that makes it matter. `end_line` is null for one line.
   - `severity`, by what breaks in the code and how often:
     - `critical`: in normal use, the code loses or corrupts data, opens a security hole, or stops working.
-    - `major`: in normal use, the code does other than it means to, or one rule must now be edited in two places.
-    - `minor`: anything that needs a rare trigger (a race, a hand-made file, an unusual setting, a second account), a cost, or a design opinion.
+    - `major`: in normal use, the code at this head does other than it means to. A second copy of a rule counts only when it already disagrees with the copy the change edited, so some path behaves wrongly today.
+    - `minor`: anything that needs a rare trigger (a race, a hand-made file, an unusual setting, a second account), a cost, a design opinion, or a shape that behaves correctly today and only makes a later change harder: one rule to edit in two places, a duplicate, a value worked out twice, a feature beside the design it should have joined.
     Only critical and major findings are posted on lines; minor ones are listed together in a collapsed section, so never raise a severity to be seen.
   - `tag`: the category from the pass's instructions.
   - `title`: one line naming the defect.
