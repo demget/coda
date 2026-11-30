@@ -6,7 +6,7 @@ Coda is a code review agent. Install its GitHub App on a repository and every pu
 
 ## What it does on a pull request
 
-- **Three passes per push:** Correctness (bugs, security, broken contracts, tests that cannot fail), Coupling (a rule changed in one place while its other copies keep the old behaviour) and Fit (a feature bolted beside the design it should have joined).
+- **Three passes:** Correctness (bugs, security, broken contracts, tests that cannot fail), Coupling (a rule changed in one place while its other copies keep the old behaviour) and Fit (a feature bolted beside the design it should have joined). All three read a pull request on its first review; each later push gets Correctness alone, so fixing findings ends a review instead of feeding it.
 - **Comments where they matter:** critical and major findings, where the code does something wrong today, go on their lines, with a suggested change when the fix is a few lines; minor ones, such as a duplicate that only makes a later change harder, and a second finding on lines another one already takes, wait in the summary.
 - **A check to merge on:** a `Coda` check stays in progress on the head until its review is posted, then passes, or turns neutral when a pass failed; its Re-run button reviews again. Require it on the branch, together with conversation resolution, and nothing merges before Coda has read it and every finding on a line is fixed or answered.
 - **Settles fixed findings:** on each push it checks its open findings against the new code, then replies "✅ Fixed in abc1234" and resolves each fixed thread.

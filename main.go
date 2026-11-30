@@ -35,8 +35,8 @@ import (
 	"time"
 )
 
-// Parallel is how many pull requests Coda reviews at once; each runs five
-// Codex jobs.
+// Parallel is how many pull requests Coda reviews at once; each runs up to
+// five Codex jobs.
 const Parallel = 2
 
 func main() {

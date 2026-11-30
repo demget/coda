@@ -31,7 +31,7 @@ var files embed.FS
 
 var prompts = template.Must(template.ParseFS(files, "prompts/*.md"))
 
-// Pass is one of the three reviews Coda runs on every push.
+// Pass is one of Coda's three reviews.
 type Pass struct {
 	Key, Title string
 	File       string // its instructions, in passes/
@@ -348,6 +348,13 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		return err
 	}
 
+	// Coupling and Fit judge the shape of the whole change, so they read a
+	// pull request once. Later pushes mostly fix findings, and reviewing
+	// their shape again keeps a review from ever ending.
+	passes := Passes
+	if last != "" {
+		passes = Passes[:1]
+	}
 	jobs := map[string]job{}
 	var prior []string
 	for _, t := range pr.Threads {
@@ -359,7 +366,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	for _, f := range pr.State.Fixed {
 		prior = append(prior, fmt.Sprintf("- %s · %s (fixed)", f.Pass, f.Title))
 	}
-	for _, p := range Passes {
+	for _, p := range passes {
 		instructions, _ := files.ReadFile(p.File)
 		body := pr.Data.Body
 		if body == "" {
@@ -369,7 +376,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 			"Title": p.Title, "Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
 			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
-			"Ignored": strings.Join(skipped, ", "),
+			"Ignored": strings.Join(skipped, ", "), "Alone": len(passes) == 1,
 		}, findingsSchema}
 	}
 	if open := pr.Open(); last != "" && len(open) > 0 {
@@ -413,7 +420,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if c, err = rv.App.Repo(ctx, repo); err != nil {
 		return err
 	}
-	failed, err := post(ctx, c, rv.App.Bot, pr, dir, base, head, results, ignore)
+	failed, err := post(ctx, c, rv.App.Bot, pr, dir, base, head, passes, results, ignore)
 	if err != nil {
 		return err
 	}
@@ -575,8 +582,8 @@ type reviewComment struct {
 }
 
 // post settles fixed findings, posts the new ones and rewrites the summary. It
-// returns the passes that failed.
-func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, results map[string]json.RawMessage, ignore Ignore) ([]string, error) {
+// returns which of the passes that ran failed.
+func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, passes []Pass, results map[string]json.RawMessage, ignore Ignore) ([]string, error) {
 	state := pr.State
 
 	// Settle what the new commits fixed: a thread gets a reply and is
@@ -636,7 +643,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 	}
 	var all []found
 	var failed []string
-	for _, p := range Passes {
+	for _, p := range passes {
 		raw, ok := results[p.Key]
 		if !ok {
 			failed = append(failed, p.Title)
