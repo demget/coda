@@ -75,11 +75,11 @@ func render(pr *PR, word string) string {
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	line("%s\n### %s\n<sub>Correctness, coupling and fit on GPT-6.2 Sol · 👍 or 👎 its comments to teach it</sub>\n", summaryMark, word)
 
-	line("| Pass | 🔴 | 🟠 | 🟡 | ✅ fixed |")
-	line("|:--|:-:|:-:|:-:|:-:|")
+	line("| Pass | 🔴 | 🟠 | ✅ fixed |")
+	line("|:--|:-:|:-:|:-:|")
 	for _, p := range Passes {
 		cells := []string{p.Title}
-		for _, s := range severities {
+		for _, s := range severities[:2] {
 			n := 0
 			for _, it := range append(slices.Clone(open), notes...) {
 				if it.Pass == p.Key && it.Severity == s {
@@ -134,7 +134,7 @@ func render(pr *PR, word string) string {
 		line("\n</details>")
 	}
 	if len(notes) > 0 {
-		line("\n<details><summary><b>Minor, outside the diff or on lines already commented</b> · %d</summary>\n", len(notes))
+		line("\n<details><summary><b>Outside the diff or on lines already commented</b> · %d</summary>\n", len(notes))
 		for _, n := range notes {
 			line("<details><summary>%s %s · <code>%s:%d</code> · %s</summary>\n\n%s\n\n</details>",
 				icons[n.Severity], n.Title, n.Path, n.Line, passTitle(n.Pass), n.Body)

@@ -412,6 +412,11 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	dropped, err := dropMinor(results)
+	if err != nil {
+		return err
+	}
+	slog.Info("dropped minor findings", "repo", repo, "pr", number, "head", head[:7], "dropped", dropped)
 	if err := dedupe(ctx, dir, filepath.Join(rv.Logs, repo, fmt.Sprintf("%d-%s-dedupe.log", number, head[:7])), number, head, results); err != nil {
 		return err
 	}
@@ -426,6 +431,33 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	}
 	check(ctx, c, run, head, finished(pr, head, failed))
 	return nil
+}
+
+// dropMinor removes the passes' minor findings and returns how many there
+// were. They never reach the author: whatever a reviewer shows, an author or
+// the agent working for one takes as work to do, and fixing those grows the
+// change and brings on another review.
+func dropMinor(results map[string]json.RawMessage) (int, error) {
+	dropped := 0
+	for _, p := range Passes {
+		raw, ok := results[p.Key]
+		if !ok {
+			continue
+		}
+		var r PassResult
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return 0, err
+		}
+		n := len(r.Findings)
+		r.Findings = slices.DeleteFunc(r.Findings, func(f Finding) bool { return f.Severity == "minor" })
+		dropped += n - len(r.Findings)
+		out, err := json.Marshal(r)
+		if err != nil {
+			return 0, err
+		}
+		results[p.Key] = out
+	}
+	return dropped, nil
 }
 
 // dedupe drops, from the passes' results, findings that report a defect
@@ -585,6 +617,8 @@ type reviewComment struct {
 // returns which of the passes that ran failed.
 func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head string, passes []Pass, results map[string]json.RawMessage, ignore Ignore) ([]string, error) {
 	state := pr.State
+	// A summary an older Coda wrote may still hold minor notes.
+	state.Notes = slices.DeleteFunc(slices.Clone(state.Notes), func(n Item) bool { return n.Severity == "minor" })
 
 	// Settle what the new commits fixed: a thread gets a reply and is
 	// resolved, a note is dropped.
@@ -622,10 +656,10 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		}
 	}
 
-	// Critical and major findings go on their lines; minor ones, any without
-	// a line in the diff, and any on lines a more severe finding of this push
-	// already takes, are kept as notes in the summary. Passes run blind to
-	// each other, so two on the same lines are usually one defect.
+	// Findings go on their lines; any without a line in the diff, and any on
+	// lines a more severe finding of this push already takes, are kept as
+	// notes in the summary. Passes run blind to each other, so two on the
+	// same lines are usually one defect.
 	lines, err := Commentable(ctx, dir, base, head)
 	if err != nil {
 		return nil, err
@@ -675,7 +709,7 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		taken := slices.ContainsFunc(inline, func(rc reviewComment) bool {
 			return rc.Path == f.Path && cmp.Or(rc.StartLine, rc.Line) <= end && f.Line <= rc.Line
 		})
-		if f.Severity == "minor" || !shown[f.Line] || !shown[end] || end < f.Line || taken {
+		if !shown[f.Line] || !shown[end] || end < f.Line || taken {
 			note(fd.key, f)
 			continue
 		}
