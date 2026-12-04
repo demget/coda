@@ -5,6 +5,10 @@ The working directory is the pull request's head, {{.Head}}, with the whole repo
 ## Since Coda's last review
 
 Coda last reviewed {{.Since}}. Review only what the commits since then add or change, with `git diff {{.Since}}..{{.Head}}`; the rest was reviewed already.
+{{else if .Rebased}}
+## Since Coda's last review
+
+Coda last reviewed {{.Rebased}}, and the branch was rebased since. Review only what the pull request's own change gained on the way: compare `git diff {{.Base}}...{{.Rebased}}` with `git diff {{.Base}}...{{.Head}}` and report on the difference alone; the rest was reviewed already.
 {{end}}{{if .Prior}}
 ## Coda's earlier findings
 

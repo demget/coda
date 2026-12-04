@@ -11,7 +11,7 @@ Coda is a code review agent. Install its GitHub App on a repository and every pu
 - **A check to merge on:** a `Coda` check stays in progress on the head until its review is posted, then passes, or turns neutral when a pass failed; its Re-run button reviews again. Require it on the branch, together with conversation resolution, and nothing merges before Coda has read it and every finding on a line is fixed or answered.
 - **Settles fixed findings:** on each push it checks its open findings against the new code, then replies "✅ Fixed in abc1234" and resolves each fixed thread.
 - **One summary comment, rewritten in place:** counts per pass and severity, a walkthrough of the change with a diagram, and collapsed lists of open and fixed findings.
-- **Reviews only what's new:** after the first review, each push gets only its new commits reviewed, and Coda never repeats a finding it already raised.
+- **Reviews only what's new:** after the first review, each push gets only its new commits reviewed, and Coda never repeats a finding it already raised. A rebase is not a new change: Coda reviews only what the change itself gained on the way, and nothing when it gained nothing.
 - **Learns from your reactions:** a 👎 on one of its comments keeps findings of that kind out of later reviews in that repository; a 👍 asks for more like it.
 - **Reviews code, not product:** what users see, get or pay is the owner's call, so Coda takes it as decided and reports only where the code fails at what it already does. A choice the pull request says was made on purpose is never a finding. It reads the repository's `AGENTS.md` for its conventions.
 

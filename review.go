@@ -339,22 +339,28 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if err := pr.WriteSummary(ctx, c, status(pr, fmt.Sprintf("⏳ Reviewing `%s`…", head[:7]))); err != nil {
 		return err
 	}
-	since := ""
-	if last != "" && isAncestor(ctx, dir, last, head) {
-		since = last
+	// Coupling and Fit judge the shape of the whole change, so they read a
+	// pull request once. Later pushes mostly fix findings, and reviewing
+	// their shape again keeps a review from ever ending.
+	passes, since, rebased := Passes, "", ""
+	if last != "" {
+		passes = Passes[:1]
+		switch {
+		case isAncestor(ctx, dir, last, head):
+			since = last
+		// A rebase carries a change Coda has read: nothing new when it is the
+		// same change, and otherwise only what the change gained on the way.
+		case sameChange(ctx, dir, base, last, head):
+			passes = nil
+		case has(ctx, dir, last):
+			rebased = last
+		}
 	}
 	learned, err := reactions(ctx, c, rv.App.Bot)
 	if err != nil {
 		return err
 	}
 
-	// Coupling and Fit judge the shape of the whole change, so they read a
-	// pull request once. Later pushes mostly fix findings, and reviewing
-	// their shape again keeps a review from ever ending.
-	passes := Passes
-	if last != "" {
-		passes = Passes[:1]
-	}
 	jobs := map[string]job{}
 	var prior []string
 	for _, t := range pr.Threads {
@@ -374,7 +380,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		}
 		jobs[p.Key] = job{"review.md", map[string]any{
 			"Title": p.Title, "Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
-			"BaseRef": pr.Data.Base.Ref, "Since": since, "Prior": strings.Join(prior, "\n"),
+			"BaseRef": pr.Data.Base.Ref, "Since": since, "Rebased": rebased, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
 			"Ignored": strings.Join(skipped, ", "), "Alone": len(passes) == 1,
 		}, findingsSchema}
@@ -388,9 +394,11 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
 		}, checkSchema}
 	}
-	jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
-		"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
-	}, walkSchema}
+	if len(passes) > 0 {
+		jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
+			"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
+		}, walkSchema}
+	}
 
 	results := map[string]json.RawMessage{}
 	var mu sync.Mutex

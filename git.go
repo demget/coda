@@ -88,6 +88,23 @@ func isAncestor(ctx context.Context, dir, a, b string) bool {
 	return err == nil
 }
 
+// sameChange reports whether heads a and b change the same thing against
+// base, as a rebase that touched nothing of the change's own leaves them.
+func sameChange(ctx context.Context, dir, base, a, b string) bool {
+	id := func(head string) string {
+		diff, err := git(ctx, dir, "diff", base+"..."+head)
+		if err != nil {
+			return ""
+		}
+		cmd := exec.CommandContext(ctx, "git", "patch-id", "--stable")
+		cmd.Dir, cmd.Stdin = dir, strings.NewReader(diff)
+		out, _ := cmd.Output()
+		return string(out)
+	}
+	ida := id(a)
+	return ida != "" && ida == id(b)
+}
+
 func git(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
