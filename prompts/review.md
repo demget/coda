@@ -67,5 +67,5 @@ Return the JSON your output schema describes.
     Only critical and major findings reach the author; minor ones are counted and dropped, so never raise a severity to be seen.
   - `tag`: the category from the pass's instructions.
   - `title`: one line naming the defect.
-  - `body`: Markdown, short. Start with the trigger: what input or sequence makes it happen, and how likely that is. Then name every other site involved as `path:line`, say what goes wrong in the code, and give the smallest fix. Mark a consequence you inferred but did not reproduce as plausible.
+  - `body`: Markdown, short. Start with the trigger: what input or sequence makes it happen, and how likely that is. Then name every other site involved as `path:line`, say what goes wrong in the code, and give the smallest fix: one that changes or removes code the pull request already has. When only a new mechanism would fix it, such as a queue, a lock, a retry, a cache or a flag, say so in one sentence and leave the choice to the author. Mark a consequence you inferred but did not reproduce as plausible.
   - `suggestion`: when the fix replaces exactly lines `line` to `end_line`, the full replacement text for them, indented as in the file; otherwise null.
