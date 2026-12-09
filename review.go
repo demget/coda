@@ -23,7 +23,6 @@ import (
 const (
 	Model  = "gpt-6.2-sol"
 	Effort = "high"
-	Tier   = "priority" // Codex's Fast tier
 )
 
 //go:embed passes prompts
@@ -552,7 +551,6 @@ func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, err
 		"-C", dir,
 		"-m", Model,
 		"-c", "model_reasoning_effort="+Effort,
-		"-c", "service_tier="+Tier,
 		"--sandbox", "read-only",
 		"--color", "never",
 		"--output-schema", filepath.Join(tmp, "schema.json"),
