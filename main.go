@@ -4,7 +4,7 @@
 // comment on the pull request current.
 //
 //	coda                      serve GitHub's webhooks
-//	coda review <repo> <pr>   review one pull request now, such as coda review demget/nim 1
+//	coda review <repo> <pr>   review one pull request now, such as coda review owner/repo 1
 //
 // It reads CODA_APP_ID, CODA_PRIVATE_KEY_FILE, CODA_WEBHOOK_SECRET and
 // CODA_ACCOUNTS, the comma-separated GitHub accounts it serves; keeps
