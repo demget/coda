@@ -1,6 +1,6 @@
 # Coda
 
-Coda is a code review agent: a GitHub App whose server reviews every pull request push with Codex on the owner's ChatGPT plan, posts its findings on their lines, resolves them once fixed, and keeps one summary comment current.
+Coda is a code review agent: a GitHub App whose server reviews pull requests as they are pushed to, with Codex on the owner's ChatGPT plan, posts its findings on their lines, resolves them once fixed, and keeps one summary comment current.
 
 ## Rules
 

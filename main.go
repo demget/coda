@@ -1,7 +1,7 @@
-// Coda is a code review agent. As a GitHub App it reviews every pull request
-// push on the repositories it is installed on with Codex, posts its findings
-// on their lines, resolves them once they are fixed, and keeps one summary
-// comment on the pull request current.
+// Coda is a code review agent. As a GitHub App it reviews pull requests as they
+// are pushed to on the repositories it is installed on, with Codex, posts its
+// findings on their lines, resolves them once they are fixed, and keeps one
+// summary comment on the pull request current.
 //
 //	coda                      serve GitHub's webhooks
 //	coda review <repo> <pr>   review one pull request now, such as coda review owner/repo 1
@@ -39,6 +39,10 @@ import (
 // three Codex jobs.
 const Parallel = 2
 
+// Quiet is how long a pull request goes without a push before Coda reviews it,
+// so a burst of pushes gets one review instead of one each.
+const Quiet = 5 * time.Minute
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("coda", "err", err)
@@ -65,7 +69,7 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("pull request number: %w", err)
 		}
-		return rv.Review(ctx, os.Args[2], n)
+		return rv.Review(ctx, os.Args[2], n, Held{})
 	}
 	if len(os.Args) > 1 {
 		return errors.New("usage: coda | coda review <owner/repo> <pr>")
@@ -115,7 +119,10 @@ type Queue struct {
 
 type review struct{ cancel context.CancelFunc }
 
-func (q *Queue) Push(repo string, number int) {
+// Push reviews a pull request, in place of any review of it still waiting or
+// running. pushed is the head a push has just made, which is reviewed once it
+// has been the head for Quiet; when empty, the review starts at once.
+func (q *Queue) Push(repo string, number int, pushed string) {
 	key := fmt.Sprintf("%s#%d", repo, number)
 	ctx, cancel := context.WithCancel(q.ctx)
 	r := &review{cancel}
@@ -135,6 +142,15 @@ func (q *Queue) Push(repo string, number int) {
 			}
 			q.mu.Unlock()
 		}()
+		var held Held
+		if pushed != "" {
+			held = q.rv.Hold(ctx, repo, number, pushed)
+			select {
+			case <-time.After(Quiet):
+			case <-ctx.Done():
+				return
+			}
+		}
 		select {
 		case q.sem <- struct{}{}:
 			defer func() { <-q.sem }()
@@ -142,7 +158,7 @@ func (q *Queue) Push(repo string, number int) {
 			return
 		}
 		slog.Info("reviewing", "repo", repo, "pr", number)
-		if err := q.rv.Review(ctx, repo, number); err != nil && ctx.Err() == nil {
+		if err := q.rv.Review(ctx, repo, number, held); err != nil && ctx.Err() == nil {
 			slog.Error("review failed", "repo", repo, "pr", number, "err", err)
 		}
 	}()
@@ -171,6 +187,7 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 			PullRequest struct {
 				Number int
 				Head   struct {
+					SHA  string
 					Repo *struct {
 						FullName string `json:"full_name"`
 					}
@@ -199,12 +216,18 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 		if r.Header.Get("X-GitHub-Event") == "check_run" && ev.Action == "rerequested" &&
 			ev.CheckRun.Name == CheckName && slices.Contains(q.accounts, ev.Repository.Owner.Login) {
 			for _, pr := range ev.CheckRun.PullRequests {
-				q.Push(ev.Repository.FullName, pr.Number)
+				q.Push(ev.Repository.FullName, pr.Number, "")
 			}
 			return
 		}
 		if r.Header.Get("X-GitHub-Event") != "pull_request" {
 			return
+		}
+		// Only these two bring a new head; the others may find one already
+		// reviewed, whose finished check must not go back to waiting.
+		pushed := ""
+		if ev.Action == "opened" || ev.Action == "synchronize" {
+			pushed = ev.PullRequest.Head.SHA
 		}
 		actions := []string{"opened", "synchronize", "reopened", "ready_for_review"}
 		head := ev.PullRequest.Head.Repo
@@ -217,7 +240,7 @@ func (q *Queue) Webhook(secret string) http.HandlerFunc {
 		case head == nil || head.FullName != ev.Repository.FullName:
 			slog.Info("ignoring a pull request from a fork", "repo", ev.Repository.FullName, "pr", ev.PullRequest.Number)
 		default:
-			q.Push(ev.Repository.FullName, ev.PullRequest.Number)
+			q.Push(ev.Repository.FullName, ev.PullRequest.Number, pushed)
 		}
 	}
 }
@@ -238,7 +261,8 @@ func (q *Queue) evict(id int64, account string) {
 
 // sweep catches up on what happened while Coda was down: it uninstalls from
 // accounts it does not serve, and re-runs the reviews a restart cut short,
-// whose Coda check is still in progress on an open pull request's head.
+// whose Coda check is still waiting or in progress on an open pull request's
+// head.
 func (q *Queue) sweep() error {
 	var installs []struct {
 		ID      int64
@@ -286,7 +310,7 @@ func (q *Queue) sweep() error {
 				for _, run := range runs.CheckRuns {
 					if fmt.Sprint(run.App.ID) == q.rv.App.ID && run.Status != "completed" {
 						slog.Info("resuming a review a restart cut short", "repo", r.FullName, "pr", p.Number)
-						q.Push(r.FullName, p.Number)
+						q.Push(r.FullName, p.Number, "")
 						break
 					}
 				}

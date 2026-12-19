@@ -8,9 +8,9 @@ import (
 	"strings"
 )
 
-// CheckName is the check run Coda keeps on a pull request's head. It stays in
-// progress until the review is posted, so a branch that requires it merges
-// nothing before Coda has read it.
+// CheckName is the check run Coda keeps on a pull request's head. It stays
+// queued or in progress until the review is posted, so a branch that requires
+// it merges nothing before Coda has read it.
 const CheckName = "Coda"
 
 type CheckRun struct {

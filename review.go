@@ -268,37 +268,66 @@ type Reviewer struct {
 	Logs  string
 }
 
+// Held is a pushed head and the check that holds it until Coda reviews it.
+type Held struct {
+	Head  string
+	Check int64
+}
+
+// Hold puts a queued check on a head Coda will review later. A branch that
+// requires the check cannot merge meanwhile, and a restart finds it and
+// reviews the head.
+func (rv *Reviewer) Hold(ctx context.Context, repo string, number int, head string) Held {
+	c, err := rv.App.Repo(ctx, repo)
+	if err != nil {
+		slog.Warn("hold a pushed head", "repo", repo, "pr", number, "head", head[:7], "err", err)
+		return Held{}
+	}
+	return Held{head, check(ctx, c, 0, head, CheckRun{Status: "queued", DetailsURL: prURL(repo, number), Output: CheckOutput{
+		Title: "Waiting for the pushes to stop", Summary: fmt.Sprintf("Coda reviews this head once %d minutes pass without another push.", int(Quiet.Minutes())),
+	}})}
+}
+
+// prURL is a pull request's page. Without a link of its own, a check links to
+// the app's homepage.
+func prURL(repo string, number int) string {
+	return fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
+}
+
 // Review brings one pull request up to date: it settles the findings the
-// new commits fixed, posts the new ones, and rewrites the summary.
-func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err error) {
+// new commits fixed, posts the new ones, and rewrites the summary. held is the
+// check its head has been waiting on, if any.
+func (rv *Reviewer) Review(ctx context.Context, repo string, number int, held Held) (err error) {
 	c, err := rv.App.Repo(ctx, repo)
 	if err != nil {
 		return err
 	}
-	pr, err := LoadPR(ctx, c, rv.App.Bot, number)
-	if err != nil {
-		return err
-	}
-	head, base, last := pr.Data.Head.SHA, pr.Data.Base.SHA, pr.LastReviewed()
-	if last == head {
-		// A re-requested check, or a head reviewed before Coda kept one.
-		slog.Info("already reviewed", "repo", repo, "pr", number, "head", head[:7])
-		check(ctx, c, 0, head, finished(pr, head, nil))
-		return nil
-	}
-	// Without its own link, a check links to the app's homepage.
-	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
-	run := check(ctx, c, 0, head, CheckRun{Status: "in_progress", DetailsURL: prURL, Output: CheckOutput{
-		Title: fmt.Sprintf("Reviewing %s", head[:7]), Summary: "Coda is reviewing this head.",
-	}})
+	head, run := held.Head, held.Check
 	defer func() {
 		// A review cancelled by a newer push leaves its old head's check alone.
-		if err != nil && ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil && head != "" {
 			check(ctx, c, run, head, CheckRun{Status: "completed", Conclusion: "neutral", Output: CheckOutput{
 				Title: fmt.Sprintf("Could not review %s", head[:7]), Summary: "Coda's review failed; its logs say why. Re-run this check to try again.",
 			}})
 		}
 	}()
+	pr, err := LoadPR(ctx, c, rv.App.Bot, number)
+	if err != nil {
+		return err
+	}
+	if pr.Data.Head.SHA != head {
+		head, run = pr.Data.Head.SHA, 0
+	}
+	base, last := pr.Data.Base.SHA, pr.LastReviewed()
+	if last == head {
+		// A re-requested check, or a head reviewed before Coda kept one.
+		slog.Info("already reviewed", "repo", repo, "pr", number, "head", head[:7])
+		check(ctx, c, run, head, finished(pr, head, nil))
+		return nil
+	}
+	run = check(ctx, c, run, head, CheckRun{Status: "in_progress", DetailsURL: prURL(repo, number), Output: CheckOutput{
+		Title: fmt.Sprintf("Reviewing %s", head[:7]), Summary: "Coda is reviewing this head.",
+	}})
 	dir, done, err := rv.Repos.Checkout(ctx, c, head, base)
 	if err != nil {
 		return err
