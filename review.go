@@ -20,9 +20,16 @@ import (
 	"time"
 )
 
+const Model = "gpt-6.2-sol"
+
+// Reasoning effort by job. Replayed on ten past reviews, medium cost a third
+// less than high and found about two thirds as much, so high is kept for the
+// first review, which reads the whole change. Whether a finding is fixed came
+// out the same at low, medium and high.
 const (
-	Model  = "gpt-6.2-sol"
-	Effort = "high"
+	FirstEffort = "high"
+	LaterEffort = "medium"
+	CheckEffort = "low"
 )
 
 //go:embed passes prompts
@@ -360,9 +367,9 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int, held He
 	// Coupling judges the whole change, so it reads a pull request once. Later
 	// pushes mostly fix findings, and judging their links again keeps a review
 	// from ever ending.
-	passes, since, rebased := Passes, "", ""
+	passes, effort, since, rebased := Passes, FirstEffort, "", ""
 	if last != "" {
-		passes = Passes[:1]
+		passes, effort = Passes[:1], LaterEffort
 		switch {
 		case isAncestor(ctx, dir, last, head):
 			since = last
@@ -401,7 +408,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int, held He
 			"BaseRef": pr.Data.Base.Ref, "Since": since, "Rebased": rebased, "Prior": strings.Join(prior, "\n"),
 			"Learned": learned, "Instructions": string(instructions), "Body": body,
 			"Ignored": strings.Join(skipped, ", "), "Alone": len(passes) == 1,
-		}, findingsSchema}
+		}, findingsSchema, effort}
 	}
 	if open := pr.Open(); last != "" && len(open) > 0 {
 		var items []string
@@ -410,7 +417,7 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int, held He
 		}
 		jobs["check"] = job{"check.md", map[string]any{
 			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-		}, checkSchema}
+		}, checkSchema, CheckEffort}
 	}
 
 	results := map[string]json.RawMessage{}
@@ -504,7 +511,7 @@ func dedupe(ctx context.Context, dir, log string, number int, head string, resul
 	}
 	out, err := job{"dedupe.md", map[string]any{
 		"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
-	}, dedupeSchema}.run(ctx, dir, log)
+	}, dedupeSchema, FirstEffort}.run(ctx, dir, log)
 	if err != nil {
 		slog.Error("dedupe failed, posting every finding", "err", err, "log", log)
 		return nil
@@ -553,6 +560,7 @@ type job struct {
 	prompt string
 	data   map[string]any
 	schema map[string]any
+	effort string
 }
 
 func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, error) {
@@ -580,7 +588,7 @@ func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, err
 	cmd := exec.CommandContext(ctx, "codex", append([]string{"exec",
 		"-C", dir,
 		"-m", Model,
-		"-c", "model_reasoning_effort=" + Effort,
+		"-c", "model_reasoning_effort=" + j.effort,
 		"--sandbox", "read-only",
 		"--color", "never",
 		"--output-schema", filepath.Join(tmp, "schema.json"),
