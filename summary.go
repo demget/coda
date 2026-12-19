@@ -31,11 +31,6 @@ var checkSchema = object(map[string]any{
 
 var dedupeSchema = object(map[string]any{"duplicates": array(str)})
 
-var walkSchema = object(map[string]any{
-	"groups":  array(object(map[string]any{"files": array(str), "change": str})),
-	"diagram": map[string]any{"type": []string{"string", "null"}},
-})
-
 var str = map[string]any{"type": "string"}
 
 func array(items any) map[string]any { return map[string]any{"type": "array", "items": items} }
@@ -73,7 +68,7 @@ func render(pr *PR, word string) string {
 	notes, fixed := pr.State.Notes, pr.State.Fixed
 	var b strings.Builder
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	line("%s\n### %s\n<sub>Correctness, coupling and fit on GPT-6.2 Sol · 👍 or 👎 its comments to teach it</sub>\n", summaryMark, word)
+	line("%s\n### %s\n<sub>Correctness and coupling on GPT-6.2 Sol · 👍 or 👎 its comments to teach it</sub>\n", summaryMark, word)
 
 	line("| Pass | 🔴 | 🟠 | ✅ fixed |")
 	line("|:--|:-:|:-:|:-:|")
@@ -95,23 +90,6 @@ func render(pr *PR, word string) string {
 			}
 		}
 		line("| %s |", strings.Join(append(cells, count(n)), " | "))
-	}
-
-	if w := pr.State.Walkthrough; w != nil {
-		line("\n<details><summary><b>Walkthrough</b></summary>\n\n| Files | Change |\n|:--|:--|")
-		for _, g := range w.Groups {
-			var files []string
-			for _, f := range g.Files {
-				files = append(files, "`"+f+"`")
-			}
-			line("| %s | %s |", strings.Join(files, "<br>"), g.Change)
-		}
-		if w.Diagram != nil && strings.TrimSpace(*w.Diagram) != "" {
-			d := strings.TrimSpace(*w.Diagram)
-			d = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(d, "```mermaid"), "```"))
-			line("\n```mermaid\n%s\n```", d)
-		}
-		line("\n</details>")
 	}
 
 	for _, p := range Passes {

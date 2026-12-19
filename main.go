@@ -36,7 +36,7 @@ import (
 )
 
 // Parallel is how many pull requests Coda reviews at once; each runs up to
-// five Codex jobs.
+// three Codex jobs.
 const Parallel = 2
 
 func main() {

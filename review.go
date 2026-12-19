@@ -30,7 +30,7 @@ var files embed.FS
 
 var prompts = template.Must(template.ParseFS(files, "prompts/*.md"))
 
-// Pass is one of Coda's three reviews.
+// Pass is one of Coda's two reviews.
 type Pass struct {
 	Key, Title string
 	File       string // its instructions, in passes/
@@ -39,7 +39,6 @@ type Pass struct {
 var Passes = []Pass{
 	{"correctness", "Correctness", "passes/correctness.md"},
 	{"coupling", "Coupling", "passes/untangle.md"},
-	{"fit", "Fit", "passes/make-native.md"},
 }
 
 func passTitle(key string) string {
@@ -93,22 +92,13 @@ type Fixed struct {
 	SHA   string `json:"sha"`
 }
 
-type Walkthrough struct {
-	Groups []struct {
-		Files  []string `json:"files"`
-		Change string   `json:"change"`
-	} `json:"groups"`
-	Diagram *string `json:"diagram"`
-}
-
 // State is what Coda remembers about a pull request, kept hidden in its
 // summary comment.
 type State struct {
-	Reviewed    string       `json:"reviewed,omitempty"`
-	Notes       []Item       `json:"notes,omitempty"`
-	Fixed       []Fixed      `json:"fixed,omitempty"`
-	Walkthrough *Walkthrough `json:"walkthrough,omitempty"`
-	Next        int          `json:"next,omitempty"`
+	Reviewed string  `json:"reviewed,omitempty"`
+	Notes    []Item  `json:"notes,omitempty"`
+	Fixed    []Fixed `json:"fixed,omitempty"`
+	Next     int     `json:"next,omitempty"`
 }
 
 // Comment is an issue comment, which is where the summary lives.
@@ -338,9 +328,9 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 	if err := pr.WriteSummary(ctx, c, status(pr, fmt.Sprintf("⏳ Reviewing `%s`…", head[:7]))); err != nil {
 		return err
 	}
-	// Coupling and Fit judge the shape of the whole change, so they read a
-	// pull request once. Later pushes mostly fix findings, and reviewing
-	// their shape again keeps a review from ever ending.
+	// Coupling judges the whole change, so it reads a pull request once. Later
+	// pushes mostly fix findings, and judging their links again keeps a review
+	// from ever ending.
 	passes, since, rebased := Passes, "", ""
 	if last != "" {
 		passes = Passes[:1]
@@ -392,11 +382,6 @@ func (rv *Reviewer) Review(ctx context.Context, repo string, number int) (err er
 		jobs["check"] = job{"check.md", map[string]any{
 			"Number": number, "Head": head, "Items": strings.Join(items, "\n\n"),
 		}, checkSchema}
-	}
-	if len(passes) > 0 {
-		jobs["walkthrough"] = job{"walkthrough.md", map[string]any{
-			"Number": number, "PRTitle": pr.Data.Title, "Head": head, "Base": base,
-		}, walkSchema}
 	}
 
 	results := map[string]json.RawMessage{}
@@ -745,12 +730,6 @@ func post(ctx context.Context, c *Client, bot string, pr *PR, dir, base, head st
 		}
 	}
 
-	if raw, ok := results["walkthrough"]; ok {
-		state.Walkthrough = &Walkthrough{}
-		if err := json.Unmarshal(raw, state.Walkthrough); err != nil {
-			return nil, err
-		}
-	}
 	if len(state.Fixed) > 100 {
 		state.Fixed = state.Fixed[len(state.Fixed)-100:]
 	}
