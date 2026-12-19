@@ -533,6 +533,22 @@ func dedupe(ctx context.Context, dir, log string, number int, head string, resul
 	return nil
 }
 
+// lean turns off what Codex loads into every session and a review never uses:
+// apps, plugins, goals, image tools, web search, subagents, the skill list and
+// the collaboration mode. It is half of what a job reads before its first
+// command. --strict-config fails a job when a Codex upgrade renames one.
+var lean = []string{
+	"--strict-config",
+	"--disable", "apps",
+	"--disable", "plugins",
+	"--disable", "goals",
+	"--disable", "image_generation",
+	"-c", `web_search="disabled"`,
+	"-c", "agents.enabled=false",
+	"-c", "skills.include_instructions=false",
+	"-c", "include_collaboration_mode_instructions=false",
+}
+
 type job struct {
 	prompt string
 	data   map[string]any
@@ -561,16 +577,15 @@ func (j job) run(ctx context.Context, dir, logPath string) (json.RawMessage, err
 		return nil, err
 	}
 	defer logf.Close()
-	cmd := exec.CommandContext(ctx, "codex", "exec",
+	cmd := exec.CommandContext(ctx, "codex", append([]string{"exec",
 		"-C", dir,
 		"-m", Model,
-		"-c", "model_reasoning_effort="+Effort,
+		"-c", "model_reasoning_effort=" + Effort,
 		"--sandbox", "read-only",
 		"--color", "never",
 		"--output-schema", filepath.Join(tmp, "schema.json"),
 		"-o", filepath.Join(tmp, "out.json"),
-		"-",
-	)
+	}, append(lean, "-")...)...)
 	// The model reads text from the pull request, so it gets nothing of
 	// Coda's environment but what Codex itself needs.
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "CODEX_HOME=" + os.Getenv("CODEX_HOME"), "LANG=C.UTF-8"}
